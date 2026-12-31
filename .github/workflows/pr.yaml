@@ -1,0 +1,76 @@
+name: Pull Request CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: pr-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  checks:
+    name: Nix flake check & coverage
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Run nix flake check (full pytest + coverage + OCI image)
+        run: nix flake check --print-build-logs
+
+  workflow-lint:
+    name: Lint GitHub Actions workflows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Run actionlint and zizmor
+        run: |
+          set -euo pipefail
+          nix run --inputs-from . nixpkgs#actionlint -- .github/workflows/*.yaml
+          nix run --inputs-from . nixpkgs#zizmor -- --format plain .github/workflows/
+
+  merge-gate:
+    name: Merge gate
+    runs-on: ubuntu-24.04
+    needs: [checks, workflow-lint]
+    if: always()
+    permissions: {}
+    steps:
+      - name: Verify all required jobs succeeded
+        env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          LINT_RESULT: ${{ needs.workflow-lint.result }}
+        run: |
+          set -euo pipefail
+          test "${CHECKS_RESULT}" = "success"
+          test "${LINT_RESULT}" = "success"

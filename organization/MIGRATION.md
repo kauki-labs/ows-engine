@@ -1,0 +1,56 @@
+# Migration to organization 8.9.0: groom open items
+
+`groom` fixes the open items of 8.8.0. A verdict has one status (active, lifted, expired or absent), and only an active one is counted, noted in the snapshot or applied; `verdicts` shows the status. A `needs-epic` group suggests its epic from the repo holding most of the group. `session.json` from 8.7.0 is read by every command (tests pin it). Quality checks build their reference index once, so analyze on 2,000 items drops from about 10 s to about 4 s. A revert can now undo a label groom added, through the new gh-only, revert-only op `remove_label` (`--remove-label`, per-item approval, only from the run's local log, only while the item carries the label). A run on a scratch repo showed that `gh issue edit --parent` replaces an existing parent silently, so a move onto an item that has a parent shows as `REPLACES parent X` and needs a per-item approval, never a cluster one. The docs now say what ran on gh 2.106.1 and what did not (a cross-repo URL, the first gh version with the flag); MCP `set_parent` stays unverified.
+
+Changed frozen files: `scripts/core_version.py`, `plugin.json`, `marketplace.json`.
+
+# Migration to organization 8.8.0: groom verdict memory and orphan epics
+
+`groom` gains `decide N dismiss [--item ID ...]` and `verdicts` (local, append-only verdict memory in the workspace; nothing is written to the tracker), which stops a dismissed proposal coming back and restarts the stale clock for an item a human calls still active. Orphans are grouped by the issue references in their descriptions into moves under an epic, `needs-epic` groups and `needs-epic-single` entries. The `gh` profile enables `gh issue edit --parent` (confirmed from the CLI help only) and adds the gh-only revert op `clear_parent` (`--remove-parent`). The `url-userinfo` secret scan no longer exempts a short key-shaped login.
+
+Changed frozen files: `scripts/core_version.py`, `plugin.json`, `marketplace.json`.
+
+# Migration to organization 8.7.0: groom skill
+
+Adds the `groom` skill: a human-led, agent-assisted clean-up of an organization's backlog through the tracker's MCP server (GitHub through the allow-listed `gh` CLI when no MCP server is available). It never deletes, closes or merges, and it renders its graph snapshot as the `backlog` lens of the atlas view in the status site. No existing skill changes behaviour.
+
+Changed frozen files: `scripts/core_version.py`, `plugin.json`, `marketplace.json`.
+
+# Migration to organization 8.6.2: synthetic workflow test fixtures
+
+Replaces real domain workflow fixtures and private workflow or owner names in tests with compact synthetic samples (`sample-flow.yaml`, `delivery-flow.json`, `rollout-flow`, `audit-scan`, `example-owner`), and expands `test_public_export_purity` to enforce fixture size limits and zero pack-specific or personal handle leaks.
+
+Changed frozen files: `scripts/core_version.py`, `plugin.json`, `marketplace.json`.
+
+# Migration to organization 8.6.1: public-export cleanup
+
+Scrubs pre-8.0.0 workflow-pack history from `MIGRATION.md`, generalizes `workflow` docs and craft vendoring (`--skills`, keeping `--swe` as an alias), removes internal infrastructure names from `atlas` and `status` examples and tests, and adds `test_public_export_purity` to enforce zero private URLs or pack-specific paths in the execution core.
+
+Changed frozen files: `scripts/core_version.py`, `scripts/crafts.py`, `scripts/vendor-crafts.py`, `SKILL.md`, `plugin.json`, `marketplace.json`.
+
+# Migration to organization 8.0.0-rc.1: core version contract and pack schemas
+
+Begins the `8.0.0` decoupling series separating the domain-neutral execution core (`org-core` and `mkOrgRoot`) from external workflow packs. Adds `scripts/core_version.py` (`CORE_VERSION`, `CORE_API = 1`, `CORE_BINS = ("org-memory",)`, shebang-normalized `engine_digest()`, stdlib SemVer 2.0.0 prerelease range matcher, and schema validators) plus Draft 2020-12 JSON Schemas under `schemas/org-core/` (`pack.schema.json`, `org-config.schema.json`, `org-lock.schema.json`).
+
+## Signing a new snapshot
+
+`skills/workflow/scripts/` and the other core paths are frozen outside the org root (`DEFAULT_FROZEN_OUTSIDE` in `org_runtime.py`). When running `org.py serve` in signed mode, upgrading the core requires the owner to sign a new snapshot against the target org root (`ROOT`), state directory (`STATE`), repository (`REPO`), owner SSH private key (`OWNER_KEY`), and plugin directory (`PLUGIN`):
+
+```sh
+python3 - "$ROOT" "$STATE" "$REPO" "$OWNER_KEY" "$PLUGIN" <<'EOF'
+import hashlib, os, subprocess, sys
+root, state, repo, key, plugin = sys.argv[1:6]
+sys.path.insert(0, os.path.join(plugin, "skills", "workflow", "scripts"))
+import org, org_runtime as ort
+ring = org._load_ring(state, ort.SshKeygenVerifier())
+store = ort.SnapshotStore(os.path.join(state, "snapshots"))
+files = ort.build_file_map(root)
+outside = ort.FrozenOutside(repo, ort.DEFAULT_FROZEN_OUTSIDE).map()
+root_id = hashlib.sha256(os.path.realpath(root).encode()).hexdigest()[:32]
+event = store.next_event(files, outside, root_id, ring)
+sig = subprocess.run(["ssh-keygen", "-Y", "sign", "-q", "-f", key, "-n", "org-snapshot"],
+                     input=ort.event_payload(event), capture_output=True, check=True).stdout.decode()
+store.add(event, sig, files, outside)
+print(f"signed snapshot {event['data']['seq']} of {root} ({len(files)} root files, {len(outside)} outside)")
+EOF
+```
