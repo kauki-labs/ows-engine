@@ -56,6 +56,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -1478,12 +1479,15 @@ class OrgProcessHost(it.ProcessHost):
         self.stack = {"bin-env": {}, "roles": {}}
         self.policies = {}
         self._workflow_of = lambda key: None
-        self._traceparent = None
+        self._tp_local = threading.local()
         os.makedirs(self.session_dir, exist_ok=True)
 
     def set_traceparent(self, traceparent):
-        """Bind or clear the active W3C traceparent propagated to child subprocesses."""
-        self._traceparent = traceparent
+        """Bind or clear the active thread-local W3C traceparent propagated to child subprocesses."""
+        self._tp_local.value = traceparent
+
+    def _current_traceparent(self):
+        return getattr(self._tp_local, "value", None)
 
     def bind_stack(self, stack, workflow_of):
         """The stack data (a plain dict: `bin-env` and `roles`, already checked) and a key-to-workflow function."""
@@ -1555,6 +1559,14 @@ class OrgProcessHost(it.ProcessHost):
         if role_cfg:
             if "harness" in role_cfg:
                 env["ORG_HARNESS"] = role_cfg["harness"]
+                if role_cfg["harness"] != "openai-compat":
+                    for openai_var in (
+                        "ORG_OPENAI_BASE_URL",
+                        "ORG_OPENAI_MODEL",
+                        "ORG_OPENAI_INPUT_USD_PER_1M",
+                        "ORG_OPENAI_OUTPUT_USD_PER_1M",
+                    ):
+                        env.pop(openai_var, None)
             if "base_url" in role_cfg:
                 env["ORG_OPENAI_BASE_URL"] = role_cfg["base_url"]
             if "sandbox" in role_cfg:
@@ -1567,8 +1579,9 @@ class OrgProcessHost(it.ProcessHost):
                 env["ORG_OPENAI_INPUT_USD_PER_1M"] = str(role_cfg["input_usd_per_1m"])
             if "output_usd_per_1m" in role_cfg:
                 env["ORG_OPENAI_OUTPUT_USD_PER_1M"] = str(role_cfg["output_usd_per_1m"])
-        if self._traceparent:
-            env["TRACEPARENT"] = self._traceparent
+        tp = self._current_traceparent()
+        if tp:
+            env["TRACEPARENT"] = tp
         if item is not None:
             env["ORG_ITEM"] = str(item)
         return env
@@ -1682,8 +1695,9 @@ class OrgProcessHost(it.ProcessHost):
     def run_step(self, req):
         if req.command != "agent-run":
             env = self._bin_env(req.key, getattr(req, "workflow", None))
-            if self._traceparent:
-                env["TRACEPARENT"] = self._traceparent
+            tp = self._current_traceparent()
+            if tp:
+                env["TRACEPARENT"] = tp
             if isinstance(req.run_id, str) and it.RUN_ID.fullmatch(req.run_id):
                 ev_dir = os.path.join(self.session_dir, "evidence", req.run_id)
                 os.makedirs(ev_dir, mode=0o700, exist_ok=True)
@@ -1817,8 +1831,8 @@ def validate_stack(stack, manifest):
             if "base_url" in entry:
                 if not _http_url_ok(entry["base_url"]):
                     return f"{at}.base_url", "must be an http(s) URL without whitespace"
-                if "harness" in entry and entry["harness"] != "openai-compat":
-                    return f"{at}.base_url", "only allowed with harness 'openai-compat'"
+                if entry.get("harness") != "openai-compat":
+                    return f"{at}.base_url", "requires harness 'openai-compat'"
             if "sandbox" in entry and (not isinstance(entry["sandbox"], str) or entry["sandbox"] not in STACK_SANDBOXES):
                 return f"{at}.sandbox", f"must be one of {', '.join(STACK_SANDBOXES)}"
             if "sandbox_template" in entry:
@@ -1828,8 +1842,11 @@ def validate_stack(stack, manifest):
                 if entry.get("sandbox") == "none":
                     return f"{at}.sandbox_template", "cannot be set when sandbox is 'none'"
             for rate_key in ("input_usd_per_1m", "output_usd_per_1m"):
-                if rate_key in entry and not _finite_nonneg(entry[rate_key]):
-                    return f"{at}.{rate_key}", "must be a finite non-negative number"
+                if rate_key in entry:
+                    if not _finite_nonneg(entry[rate_key]):
+                        return f"{at}.{rate_key}", "must be a finite non-negative number"
+                    if entry.get("harness") != "openai-compat":
+                        return f"{at}.{rate_key}", "requires harness 'openai-compat'"
             tools = entry.get("tools", [])
             if not isinstance(tools, list):
                 return f"{at}.tools", "must be a list"

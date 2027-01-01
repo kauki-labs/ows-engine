@@ -477,3 +477,113 @@ def test_telemetry_host_records_model_step_and_judge_cost():
     assert calls[0]["model"] == "fast-1" and calls[0]["is_judge"] is False
     assert calls[1]["model"] == "judge-1" and calls[1]["is_judge"] is True
 
+
+def test_telemetry_concurrent_traceparent_isolation(tmp_path):
+    """Regression: concurrent threads on one OrgProcessHost must never clobber each other's TRACEPARENT."""
+    root = tmp_path / "org-root"
+    root.mkdir()
+    host = ort.OrgProcessHost(root, tmp_path / "sessions", env={})
+    barrier = threading.Barrier(2)
+    seen = {}
+
+    class BarrierInner:
+        def __init__(self, root_dir):
+            self.root = str(root_dir)
+
+        def run_step(self, req):
+            tp_before = host._env(req).get("TRACEPARENT")
+            barrier.wait(timeout=5)
+            tp_after = host._env(req).get("TRACEPARENT")
+            seen[req.key] = (tp_before, tp_after)
+            return it.StepOutcome(exit_code=0, output={}, duration=0.01)
+
+    with _CaptureServer() as srv:
+        sink = telemetry.TelemetrySink(otlp_endpoint=srv.base_url)
+        sink.start_run("run-conc-1", "delivery")
+        wrapped = ort._TelemetryHost(BarrierInner(root), sink, host)
+
+        def worker(step_key):
+            req = it.StepRequest(
+                key=step_key,
+                rel=step_key,
+                path=step_key,
+                command="agent-run",
+                arguments=[],
+                argv=["agent-run", "--role", "worker", "--brief", "briefs/w.md"],
+                role="worker",
+                brief="briefs/w.md",
+                by="model",
+                input={},
+                limit=60,
+                run_id="run-conc-1",
+            )
+            wrapped.run_step(req)
+
+        t1 = threading.Thread(target=worker, args=("branch-a",))
+        t2 = threading.Thread(target=worker, args=("branch-b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        sink.finish_run("run-conc-1", status="success")
+
+    tp_a1, tp_a2 = seen["branch-a"]
+    tp_b1, tp_b2 = seen["branch-b"]
+    assert tp_a1 == tp_a2 and TRACEPARENT_RE.fullmatch(tp_a1)
+    assert tp_b1 == tp_b2 and TRACEPARENT_RE.fullmatch(tp_b1)
+    assert tp_a1 != tp_b1, "concurrent branches must carry distinct span IDs"
+    assert host._current_traceparent() is None
+
+
+def test_telemetry_missing_ca_file_fails_open(tmp_path):
+    """Regression: unreadable ORG_TELEMETRY_CA_FILE degrades fail-open and never aborts workflow execution."""
+    root, _ = _build_org_root(tmp_path)
+    sink = telemetry.TelemetrySink.from_env({
+        "ORG_OTLP_ENDPOINT": "https://otel.example.com:4318",
+        "ORG_TELEMETRY_CA_FILE": str(tmp_path / "does-not-exist.pem"),
+    })
+    assert sink.enabled is True
+    host = ort.OrgProcessHost(root, tmp_path / "sessions", env={})
+    rt = ort.OrgRuntime(
+        root,
+        ledger_path=tmp_path / "ca.ledger",
+        ledger_key=KEY,
+        ring=ort.KeyRing({}),
+        host=host,
+        snapshots=ort.UNENFORCED,
+        frozen=ort.NO_OUTSIDE,
+        allow_legacy_flat=True,
+        collector=lambda *a, **k: 1,
+        telemetry=sink,
+    )
+    err_buf = io.StringIO()
+    with redirect_stderr(err_buf):
+        res = rt.run("delivery")
+    assert res.status == "success"
+    assert sink.errors > 0
+
+
+def test_telemetry_late_finish_step_after_finish_run_still_emits():
+    """Regression: a trailing finish_step called after finish_run still flushes its OTLP span."""
+    with _CaptureServer() as srv:
+        sink = telemetry.TelemetrySink(otlp_endpoint=srv.base_url, ingest_endpoint=srv.base_url)
+        sink.start_run("run-late-1", "delivery")
+        tp = sink.start_step("run-late-1", "slow-step", command="probe")
+        assert tp and TRACEPARENT_RE.fullmatch(tp)
+        sink.finish_run("run-late-1", status="failed", error="aborted early")
+        span_id = sink.finish_step("run-late-1", "slow-step", status="done", duration_s=0.5)
+        assert span_id is not None
+
+    spans = [
+        sp
+        for r in srv.requests if r["path"] == "/v1/traces"
+        for rs in r["body"]["resourceSpans"]
+        for ss in rs["scopeSpans"]
+        for sp in ss["spans"]
+    ]
+    root_span = next(s for s in spans if not s.get("parentSpanId"))
+    late_span = next(s for s in spans if s["name"] == "ows.step:slow-step")
+    assert late_span["traceId"] == root_span["traceId"]
+    assert late_span["parentSpanId"] == root_span["spanId"]
+
+

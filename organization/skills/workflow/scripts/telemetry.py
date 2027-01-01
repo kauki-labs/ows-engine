@@ -121,12 +121,19 @@ class TelemetrySink:
         self._timeout = min(max(t, MIN_TIMEOUT), MAX_TIMEOUT)
 
         self._ssl_ctx = None
+        self._ca_error = None
         if isinstance(ca_file, str) and ca_file.strip():
-            self._ssl_ctx = ssl.create_default_context(cafile=ca_file.strip())
+            try:
+                self._ssl_ctx = ssl.create_default_context(cafile=ca_file.strip())
+            except (OSError, ssl.SSLError) as e:
+                # Fail-open without ever weakening TLS verification: record error and skip HTTPS posts.
+                self._ca_error = f"CA bundle unavailable ({type(e).__name__})"
 
         self._opener = opener
         self._lock = threading.Lock()
         self._runs = {}
+        self._finished_runs = {}
+        self._finished_order = []
         self._steps = {}
         self.errors = 0
 
@@ -166,6 +173,11 @@ class TelemetrySink:
 
     def _post_json(self, url, payload, token, kind):
         if not url:
+            return
+        if self._ca_error is not None:
+            with self._lock:
+                self.errors += 1
+            print(f"telemetry: {kind} export skipped: {self._ca_error}", file=sys.stderr, flush=True)
             return
         headers = {"Content-Type": "application/json", "User-Agent": "ows-engine"}
         if token:
@@ -303,7 +315,7 @@ class TelemetrySink:
             return None
         end_ns = time.time_ns()
         with self._lock:
-            run = self._runs.get(run_id)
+            run = self._runs.get(run_id) or self._finished_runs.get(run_id)
             if run is None:
                 return None
             stack = self._steps.get((run_id, key))
@@ -321,7 +333,7 @@ class TelemetrySink:
                 and math.isfinite(cost_usd)
                 and cost_usd >= 0
             )
-            if valid_cost:
+            if valid_cost and run_id in self._runs:
                 run["costs"].append(float(cost_usd))
 
         span_id = step["span_id"] if step else secrets.token_hex(8)
@@ -433,9 +445,21 @@ class TelemetrySink:
         end_ns = time.time_ns()
         with self._lock:
             run = self._runs.pop(run_id, None)
-            stale = [k for k in self._steps if k[0] == run_id]
-            for k in stale:
-                self._steps.pop(k, None)
+            if run is not None:
+                # Retain bounded metadata so trailing async steps finishing after finish_run still flush spans.
+                self._finished_runs[run_id] = {
+                    "workflow": run["workflow"],
+                    "trace_id": run["trace_id"],
+                    "root_span_id": run["root_span_id"],
+                    "kaneo_task_id": run["kaneo_task_id"],
+                    "unit_id": run["unit_id"],
+                }
+                self._finished_order.append(run_id)
+                while len(self._finished_order) > 64:
+                    evicted = self._finished_order.pop(0)
+                    self._finished_runs.pop(evicted, None)
+                    for k in [sk for sk in self._steps if sk[0] == evicted]:
+                        self._steps.pop(k, None)
         if run is None:
             return None
 

@@ -68,14 +68,16 @@ def test_validate_stack_accepts_per_role_routing_fields():
         ({"harness": "openai-compat", "base_url": "file:///etc/passwd"}, "roles.delivery.advisor.base_url"),
         ({"harness": "openai-compat", "base_url": "https://llm.example.com/v1 bad"}, "roles.delivery.advisor.base_url"),
         ({"harness": "claude-code", "base_url": "https://llm.example.com/v1"}, "roles.delivery.advisor.base_url"),
+        ({"base_url": "https://llm.example.com/v1"}, "roles.delivery.advisor.base_url"),
         ({"sandbox": "docker"}, "roles.delivery.advisor.sandbox"),
         ({"sandbox": "sandy", "sandbox_template": "--evil-flag"}, "roles.delivery.advisor.sandbox_template"),
         ({"sandbox": "sandy", "sandbox_template": "../escape"}, "roles.delivery.advisor.sandbox_template"),
         ({"sandbox": "none", "sandbox_template": "dev-rust"}, "roles.delivery.advisor.sandbox_template"),
-        ({"input_usd_per_1m": -0.1}, "roles.delivery.advisor.input_usd_per_1m"),
-        ({"input_usd_per_1m": True}, "roles.delivery.advisor.input_usd_per_1m"),
-        ({"output_usd_per_1m": float("inf")}, "roles.delivery.advisor.output_usd_per_1m"),
-        ({"output_usd_per_1m": float("nan")}, "roles.delivery.advisor.output_usd_per_1m"),
+        ({"harness": "openai-compat", "input_usd_per_1m": -0.1}, "roles.delivery.advisor.input_usd_per_1m"),
+        ({"harness": "openai-compat", "input_usd_per_1m": True}, "roles.delivery.advisor.input_usd_per_1m"),
+        ({"input_usd_per_1m": 0.25}, "roles.delivery.advisor.input_usd_per_1m"),
+        ({"harness": "openai-compat", "output_usd_per_1m": float("inf")}, "roles.delivery.advisor.output_usd_per_1m"),
+        ({"harness": "openai-compat", "output_usd_per_1m": float("nan")}, "roles.delivery.advisor.output_usd_per_1m"),
         ({"unknown_knob": "x"}, "roles.delivery.advisor.unknown_knob"),
     ],
 )
@@ -96,10 +98,12 @@ def test_org_process_host_routes_distinct_harness_and_sandbox_per_role(tmp_path)
         root,
         sessions,
         env={
-            "ORG_HARNESS": "claude-code",
+            "ORG_HARNESS": "openai-compat",
             "ORG_SANDBOX": "sandy",
             "ORG_SANDBOX_TEMPLATE": "default-box",
             "ORG_OPENAI_BASE_URL": "https://default.example.com/v1",
+            "ORG_OPENAI_INPUT_USD_PER_1M": "0.5",
+            "ORG_OPENAI_OUTPUT_USD_PER_1M": "1.5",
         },
     )
     stack = {
@@ -168,6 +172,9 @@ def test_org_process_host_routes_distinct_harness_and_sandbox_per_role(tmp_path)
     assert builder_env["ORG_HARNESS"] == "claude-code"
     assert builder_env["ORG_SANDBOX"] == "sandy"
     assert builder_env["ORG_SANDBOX_TEMPLATE"] == "builder-box"
+    assert "ORG_OPENAI_BASE_URL" not in builder_env
+    assert "ORG_OPENAI_INPUT_USD_PER_1M" not in builder_env
+    assert "ORG_OPENAI_OUTPUT_USD_PER_1M" not in builder_env
 
     # Judge call routes via judge role's own stack entry
     judge_req = it.JudgeRequest(
