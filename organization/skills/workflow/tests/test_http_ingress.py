@@ -117,7 +117,7 @@ def _setup_env(tmp_path, docs):
     key_path.write_bytes(KEY)
     os.chmod(key_path, 0o600)
     (state / "keys").mkdir()
-    (state / "keys" / "owner.pub").write_text("owner fake-owner-key\n")
+    (state / "keys" / "owner.pub").write_text("owner ssh-ed25519 AAAAowner\n")
     return root, state, inbox
 
 
@@ -384,7 +384,7 @@ def test_http_ingress_decisions_validation_and_gate_wakeup(tmp_path, monkeypatch
         decision = {
             "id": "dec-1",
             "type": "org.owner-decided",
-            "data": {"run": run_id, "decision": "approve"},
+            "data": {"run": run_id, "task": "wait", "decision": "approve"},
             "signature": "by:owner",
         }
         code, body = _http_req(f"{base}/v1/decisions", method="POST", body=json.dumps(decision), headers=hdrs)
@@ -462,3 +462,56 @@ def test_openai_compat_forwards_traceparent_and_rejects_bad_ca_file(tmp_path):
             "ORG_OPENAI_CA_FILE": str(tmp_path / "nonexistent-ca.crt"),
         })
     assert ei.value.code == "harness-unavailable"
+
+
+def test_http_ingress_unit_edge_cases(tmp_path):
+    import http_ingress
+
+    assert http_ingress.parse_listen_addr("0.0.0.0:8080") == ("0.0.0.0", 8080)
+    assert http_ingress.parse_listen_addr("[::1]:8443") == ("::1", 8443)
+    for bad in ("", "127.0.0.1", "127.0.0.1 :80", "[::1]", ":8080", "127.0.0.1:-1", "127.0.0.1:70000"):
+        with pytest.raises(ValueError):
+            http_ingress.parse_listen_addr(bad)
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    ready = threading.Event()
+    srv = http_ingress.InboxHTTPServer(
+        "127.0.0.1:0",
+        inbox_dir=str(inbox),
+        status_provider=lambda: {"pairs": [], "refusals": []},
+        auth_token="edge-tok",
+        ready_event=ready,
+    )
+    srv.start()
+    try:
+        host, port = srv.server_address
+        base = f"http://{host}:{port}"
+        # Before ready_event is set, /readyz returns 503
+        code, body = _http_req(f"{base}/readyz")
+        assert code == 503 and json.loads(body)["status"] == "starting"
+        ready.set()
+        code, body = _http_req(f"{base}/readyz")
+        assert code == 200 and json.loads(body)["status"] == "ready"
+
+        hdrs = {"Authorization": "Bearer edge-tok", "Content-Type": "application/json"}
+        # Wrong HTTP methods return 405
+        for method, path in (("GET", "/v1/events"), ("GET", "/v1/decisions"),
+                             ("DELETE", "/v1/events"), ("PUT", "/v1/status")):
+            code, _ = _http_req(f"{base}{path}", method=method, headers=hdrs)
+            assert code == 405
+        code, _ = _http_req(f"{base}/nope", method="DELETE", headers=hdrs)
+        assert code == 404
+
+        # Non-object JSON & bad id/source
+        code, _ = _http_req(f"{base}/v1/events", method="POST", body="[1,2,3]", headers=hdrs)
+        assert code == 400
+        code, _ = _http_req(f"{base}/v1/events", method="POST",
+                            body=json.dumps({"type": "evt.a", "id": ""}), headers=hdrs)
+        assert code == 400
+        code, _ = _http_req(f"{base}/v1/events", method="POST",
+                            body=json.dumps({"type": "evt.a", "source": 123}), headers=hdrs)
+        assert code == 400
+    finally:
+        srv.close()
+

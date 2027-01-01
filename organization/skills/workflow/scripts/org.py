@@ -53,6 +53,7 @@ import secrets
 import signal
 import stat
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -60,6 +61,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import assemble as asm  # noqa: E402
 import core_version as cv  # noqa: E402
 import dispatcher as dp  # noqa: E402
+import http_ingress  # noqa: E402
 import org_runtime as ort  # noqa: E402
 import telemetry  # noqa: E402
 
@@ -407,7 +409,7 @@ def _resolve_stack(args, root, state):
     raise Refused(f"{root}: no stack.yaml or stack.json in the org root (pass --stack FILE)")
 
 
-def _serve(args, host, verifier, clock, sleep, engine_dir=None):
+def _serve(args, host, verifier, clock, sleep, engine_dir=None, stop_event=None):
     root, state, inbox = (os.path.abspath(p) for p in (args.root, args.state, args.inbox))
     for label, path in (("org root", root), ("state directory", state), ("inbox", inbox)):
         if not os.path.isdir(path):
@@ -425,12 +427,13 @@ def _serve(args, host, verifier, clock, sleep, engine_dir=None):
     lock.write(f"{os.getpid()}\n")  # read by watchdog.py to tell a dead serve from a live one
     lock.flush()
     try:
-        return _serve_locked(args, host, verifier, clock, sleep, root, state, inbox, engine_dir=engine_dir)
+        return _serve_locked(args, host, verifier, clock, sleep, root, state, inbox,
+                             engine_dir=engine_dir, stop_event=stop_event)
     finally:
         lock.close()
 
 
-def _serve_locked(args, host, verifier, clock, sleep, root, state, inbox, engine_dir=None):
+def _serve_locked(args, host, verifier, clock, sleep, root, state, inbox, engine_dir=None, stop_event=None):
     key = _read_ledger_key(state)
     unsigned = bool(getattr(args, "unsigned", False))
     if unsigned:
@@ -515,20 +518,72 @@ def _serve_locked(args, host, verifier, clock, sleep, root, state, inbox, engine
     if ident is not None:
         disp.set_core_info(ident.version, ident.api, ident.digest)
 
+    listen_addr = getattr(args, "http_listen", None) or (os.environ.get("ORG_HTTP_LISTEN") or "").strip() or None
+    tls_cert = getattr(args, "http_tls_cert", None) or (os.environ.get("ORG_HTTP_TLS_CERT") or "").strip() or None
+    tls_key = getattr(args, "http_tls_key", None) or (os.environ.get("ORG_HTTP_TLS_KEY") or "").strip() or None
+    if listen_addr and args.once:
+        raise Refused("--http-listen cannot be combined with --once")
+    if (tls_cert or tls_key) and not listen_addr:
+        raise Refused("--http-tls-cert/--http-tls-key require --http-listen")
+
+    ready_event = threading.Event()
+    wake_event = threading.Event()
+    http_server = None
+    if listen_addr:
+        try:
+            http_server = http_ingress.InboxHTTPServer(
+                listen_addr,
+                inbox_dir=inbox,
+                status_provider=lambda: _build_status_payload(state),
+                auth_token=os.environ.get("ORG_INGEST_AUTH_TOKEN"),
+                auth_token_file=os.environ.get("ORG_INGEST_AUTH_TOKEN_FILE"),
+                tls_cert=tls_cert,
+                tls_key=tls_key,
+                ready_event=ready_event,
+                wake_event=wake_event,
+            )
+        except ValueError as e:
+            raise Refused(str(e)) from None
+
+    def should_stop():
+        return bool(stop) or (stop_event is not None and stop_event.is_set())
+
+    def wait_poll():
+        if http_server is not None and sleep is time.sleep:
+            deadline = time.monotonic() + args.poll
+            while not should_stop():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                step = min(rem, 0.05) if stop_event is not None else rem
+                if wake_event.wait(step):
+                    wake_event.clear()
+                    break
+            return
+        sleep(args.poll)
+
     def report():
         for i, feed in enumerate((start, decisions)):
             for text in feed.rejected[shown[i]:]:
                 _say(f"rejected {text}", sys.stderr)
             shown[i] = len(feed.rejected)
 
+    def _on_signal(*_):
+        stop.append(1)
+        wake_event.set()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            old[sig] = signal.signal(sig, lambda *_: stop.append(1))
+            old[sig] = signal.signal(sig, _on_signal)
         except ValueError:  # not the main thread: the caller owns the signals
             pass
+    if http_server is not None:
+        http_server.start()
     try:
         code = _resume_starting(disp, state, make_runtime)
-        while not stop:
+        ready_event.set()
+        while not should_stop():
+            wake_event.clear()
             events = start.poll()
             items = list(start.items)
             report()
@@ -545,14 +600,16 @@ def _serve_locked(args, host, verifier, clock, sleep, root, state, inbox, engine
                         refused = refused or rec.get("event") == event.get("id")
                 start.ack_path(path, ".rejected" if refused else ".seen")
                 report()
-                if stop:
+                if should_stop():
                     break
             if not events:
                 if args.once:
                     break
-                if not stop:
-                    sleep(args.poll)
+                if not should_stop():
+                    wait_poll()
     finally:
+        if http_server is not None:
+            http_server.close()
         for sig, handler in old.items():
             signal.signal(sig, handler)
         report()
@@ -647,8 +704,8 @@ def _header_info(path):
     return {}
 
 
-def _status(args):
-    state = os.path.abspath(args.state)
+def _build_status_payload(state):
+    state = os.path.abspath(state)
     if not os.path.isdir(state):
         raise Refused(f"{state}: the state directory is not a directory")
     try:
@@ -699,22 +756,28 @@ def _status(args):
     core_version = data.get("core_version") or ident.version
     core_api = data.get("core_api") if data.get("core_api") is not None else ident.api
     engine_digest = data.get("engine_digest") or ident.digest
+    return {
+        "core_version": core_version,
+        "core_api": core_api,
+        "engine_digest": engine_digest,
+        "pairs": pairs,
+        "refusals": data["refusals"],
+        "outside_check": data.get("outside_check"),
+        "snapshot_check": data.get("snapshot_check"),
+    }
+
+
+def _status(args):
+    payload = _build_status_payload(args.state)
     if args.json:
-        _say(json.dumps({
-            "core_version": core_version,
-            "core_api": core_api,
-            "engine_digest": engine_digest,
-            "pairs": pairs,
-            "refusals": data["refusals"],
-            "outside_check": data.get("outside_check"),
-            "snapshot_check": data.get("snapshot_check"),
-        }, sort_keys=True))
+        _say(json.dumps(payload, sort_keys=True))
         return 0
-    if data.get("snapshot_check") == "disabled":
+    pairs = payload["pairs"]
+    if payload.get("snapshot_check") == "disabled":
         _say("snapshot check: DISABLED (running without owner-signed snapshots)")
-    if data.get("outside_check") == "disabled":
+    if payload.get("outside_check") == "disabled":
         _say("outside check: DISABLED (files outside the org root are not compared with the snapshot)")
-    if not pairs and not data["refusals"]:
+    if not pairs and not payload["refusals"]:
         _say("no events dispatched yet")
     for p in pairs:
         last = p["last"]
@@ -726,7 +789,7 @@ def _status(args):
         susp = f" [suspended={p['suspended']}]" if p.get("suspended") else ""
         _say(f"{p['workflow']} event={p['event']} {p['state']}{susp} run={p['run_id'] or '-'} "
              f"status={p['status'] or '-'} | {tail} ({check})" + (f" reason={p['reason']}" if p["reason"] else ""))
-    for r in data["refusals"][-20:]:
+    for r in payload["refusals"][-20:]:
         _say(f"refused {r.get('workflow') or '-'} event={r.get('event') or '-'}: {r.get('reason')}")
     return 0
 
@@ -757,6 +820,10 @@ def _parser():
                    help="run without owner-signed snapshots (opt-in for single-operator setups without signing keys; "
                         "warns on stderr and is recorded in dispatcher state)")
     s.add_argument("--poll", type=float, default=1.0, metavar="SECONDS", help="seconds between inbox polls")
+    s.add_argument("--http-listen", metavar="HOST:PORT",
+                   help="serve HTTP(S) event/decision ingress and health/status probes (requires auth token)")
+    s.add_argument("--http-tls-cert", metavar="FILE", help="TLS server certificate PEM for --http-listen")
+    s.add_argument("--http-tls-key", metavar="FILE", help="TLS server private key PEM for --http-listen")
     e = sub.add_parser("emit", help="write one event file into the inbox")
     e.add_argument("--inbox", required=True)
     e.add_argument("--type", required=True)
@@ -795,8 +862,9 @@ def _parse_kv_pairs(items, flag):
     return out
 
 
-def main(argv=None, *, host=None, verifier=None, clock=time.monotonic, sleep=time.sleep, engine_dir=None):
-    """Run one command and return its exit code. `host`, `verifier`, `clock`, `sleep` and `engine_dir` are test seams."""
+def main(argv=None, *, host=None, verifier=None, clock=time.monotonic, sleep=time.sleep, engine_dir=None,
+         stop_event=None):
+    """Run one command and return its exit code. `host`, `verifier`, `clock`, `sleep`, `engine_dir` and `stop_event` are test seams."""
     try:
         args = _parser().parse_args(argv)
     except SystemExit as e:
@@ -807,7 +875,7 @@ def main(argv=None, *, host=None, verifier=None, clock=time.monotonic, sleep=tim
                 raise Refused("--poll must be greater than 0")
             if args.unsigned and args.repo is not None:
                 raise Refused("--unsigned cannot be combined with --repo")
-            return _serve(args, host, verifier, clock, sleep, engine_dir=engine_dir)
+            return _serve(args, host, verifier, clock, sleep, engine_dir=engine_dir, stop_event=stop_event)
         if args.cmd == "emit":
             return _emit(args)
         if args.cmd == "assemble":

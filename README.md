@@ -43,4 +43,14 @@ Set environment variables on `ows-engine serve` (fail-open, disabled when unset,
 - `ORG_OTLP_ENDPOINT`, `ORG_OTLP_TOKEN` / `ORG_OTLP_TOKEN_FILE`, `ORG_OTLP_SERVICE_NAME` (default `ows-engine`), `ORG_OTLP_RUN_ID_ATTR`
 - `ORG_INGEST_ENDPOINT`, `ORG_INGEST_TOKEN` / `ORG_INGEST_TOKEN_FILE`
 - `ORG_TELEMETRY_CA_FILE`, `ORG_TELEMETRY_TIMEOUT` (default `5.0`)
-- Active step spans propagate W3C `TRACEPARENT` to child `agent-run` and `bin/` subprocesses.
+- Active step spans propagate W3C `TRACEPARENT` to child `agent-run` and `bin/` subprocesses (`openai-compat` forwards `traceparent` on `/chat/completions` and supports custom CA verification via `ORG_OPENAI_CA_FILE`).
+
+### HTTP(S) event and decision ingress
+
+Pass `--http-listen HOST:PORT` (or `ORG_HTTP_LISTEN`) to `ows-engine serve`, with optional `--http-tls-cert` / `--http-tls-key` (`ORG_HTTP_TLS_CERT` / `ORG_HTTP_TLS_KEY`):
+
+- Fail-closed Bearer auth via `ORG_INGEST_AUTH_TOKEN` or `ORG_INGEST_AUTH_TOKEN_FILE` (refuses to start without a token or when combined with `--once`).
+- `GET /healthz`, `GET /readyz`: unauthenticated liveness/readiness probes.
+- `GET /v1/status`: authenticated dispatcher & ledger status JSON.
+- `POST /v1/events`: authenticated event enqueue (strict JSON, 256 KiB cap, rejects `org.owner-`/`org.task-` prefixes, atomic write to `--inbox`, immediate poll wakeup).
+- `POST /v1/decisions`: authenticated signed decision enqueue (`org.owner-`/`org.task-` with `data.run`, verified by the inbox key ring).
