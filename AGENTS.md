@@ -4,7 +4,7 @@ Standalone repository for the OWS 1.1.0 governed execution engine (`org-core`), 
 
 ## Layout
 
-- `organization/skills/workflow/`: Core Python engine (`scripts/org.py`, `interpreter.py`, `org_runtime.py`, `dispatcher.py`, `watchdog.py`, `agent_run.py`, `telemetry.py`), `bindings/`, `collectors/`, `contracts/`, `schemas/`, and full `tests/`.
+- `organization/skills/workflow/`: Core Python engine (`scripts/org.py`, `interpreter.py`, `org_runtime.py`, `dispatcher.py`, `watchdog.py`, `agent_run.py`, `telemetry.py`, `http_ingress.py`), `bindings/`, `collectors/`, `contracts/`, `schemas/`, and full `tests/`.
 - `nix/mk-org-root.nix`: Pure Nix pack compiler exported as `lib.<system>.mkOrgRoot`.
 - `flake.nix`: Exports `org-core`, `ows-engine`, `ows-engine-image`, `mkOrgRoot`, and `checks.<system>.ows-engine-tests`.
 - `.github/workflows/pr.yaml`: PR verification + required `Merge gate` check.

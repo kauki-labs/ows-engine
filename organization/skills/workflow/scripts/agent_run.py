@@ -47,6 +47,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -79,6 +80,7 @@ ALLOWED_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write", "Bash")
 READ_TOOLS = ("Read", "Grep", "Glob")
 FROZEN_PARTS = ("checks/", "bin/", "collectors/", "criteria/", "workflows/", "schemas/")  # spec 7.8
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+TRACEPARENT_RE = re.compile(r"^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$", re.IGNORECASE)
 POLICY_ENV = "AGENTS_POLICY_GLOBAL"  # read by the harness policy loader; set only from ORG_POLICY_FILE (spec 8.7)
 
 
@@ -381,7 +383,7 @@ class OpenAICompatAdapter(_Adapter):
     """Provider-agnostic OpenAI-compatible HTTP chat-completions adapter (Ollama, vLLM, OpenRouter, OpenAI)."""
 
     def __init__(self, base_url=None, api_key=None, default_model=None, input_usd_per_1m=0.0, output_usd_per_1m=0.0,
-                 platform=None, opener=None):
+                 platform=None, opener=None, ca_file=None, traceparent=None):
         super().__init__(platform)
         url = (base_url or "https://api.openai.com/v1").rstrip("/")
         parsed_url = urllib.parse.urlparse(url)
@@ -391,11 +393,20 @@ class OpenAICompatAdapter(_Adapter):
         out_rate = float(output_usd_per_1m)
         if not (math.isfinite(in_rate) and in_rate >= 0 and math.isfinite(out_rate) and out_rate >= 0):
             raise PortError("invalid-input", "pricing rates must be finite non-negative numbers")
+        ssl_ctx = None
+        if isinstance(ca_file, str) and ca_file.strip():
+            try:
+                ssl_ctx = ssl.create_default_context(cafile=ca_file.strip())
+            except (OSError, ssl.SSLError) as e:
+                raise PortError("harness-unavailable", f"cannot load ORG_OPENAI_CA_FILE ({type(e).__name__})") from None
         self.base_url = url
         self.api_key = api_key or ""
         self.default_model = default_model or "gpt-4o-mini"
         self.input_usd_per_1m = in_rate
         self.output_usd_per_1m = out_rate
+        self.ssl_ctx = ssl_ctx
+        tp = traceparent.strip() if isinstance(traceparent, str) else ""
+        self.traceparent = tp.lower() if TRACEPARENT_RE.fullmatch(tp) else None
         self.opener = opener or urllib.request.urlopen
 
     def call(self, op, inp):
@@ -427,6 +438,8 @@ class OpenAICompatAdapter(_Adapter):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.traceparent:
+            headers["traceparent"] = self.traceparent
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -435,7 +448,10 @@ class OpenAICompatAdapter(_Adapter):
         )
         t0 = time.monotonic()
         try:
-            with self.opener(req, timeout=inp.get("timeout_seconds", DEFAULT_TIMEOUT)) as resp:
+            open_kwargs = {"timeout": inp.get("timeout_seconds", DEFAULT_TIMEOUT)}
+            if self.ssl_ctx is not None:
+                open_kwargs["context"] = self.ssl_ctx
+            with self.opener(req, **open_kwargs) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except (TimeoutError, socket.timeout):
             raise PortError("timeout", "openai-compat endpoint timed out") from None
@@ -1147,6 +1163,8 @@ def _make_adapter(env):
             default_model=env.get("ORG_OPENAI_MODEL"),
             input_usd_per_1m=_rate("ORG_OPENAI_INPUT_USD_PER_1M"),
             output_usd_per_1m=_rate("ORG_OPENAI_OUTPUT_USD_PER_1M"),
+            ca_file=env.get("ORG_OPENAI_CA_FILE"),
+            traceparent=env.get("TRACEPARENT"),
         )
     if name == "scripted" and _test_flag(env):
         path = env.get("ORG_HARNESS_SCRIPT")
