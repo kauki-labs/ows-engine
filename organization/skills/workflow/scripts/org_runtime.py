@@ -48,6 +48,7 @@ import dataclasses
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -55,8 +56,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
+import urllib.parse
 from collections import deque
 from pathlib import Path
 
@@ -1121,6 +1124,157 @@ class _VerifiedHost:
         return self._inner.run_judge(req)
 
 
+def _argv_flag(argv, flag):
+    try:
+        idx = list(argv).index(flag)
+    except ValueError:
+        return None
+    return argv[idx + 1] if idx + 1 < len(argv) else None
+
+
+def _extract_correlation(inp):
+    """Extract optional kaneo_task_id / unit_id from workflow input or dispatched event payload."""
+    sources = []
+    if isinstance(inp, dict):
+        sources.append(inp)
+        ev = inp.get("event")
+        if isinstance(ev, dict) and isinstance(ev.get("data"), dict):
+            sources.append(ev["data"])
+    kaneo_task_id = unit_id = None
+    for src in sources:
+        if kaneo_task_id is None and isinstance(src.get("kaneo_task_id"), str) and src["kaneo_task_id"].strip():
+            kaneo_task_id = src["kaneo_task_id"].strip()
+        if unit_id is None and isinstance(src.get("unit_id"), str) and src["unit_id"].strip():
+            unit_id = src["unit_id"].strip()
+    return kaneo_task_id, unit_id
+
+
+class _TelemetryHost:
+    """Wraps a live host to emit per-step OTLP/ingest telemetry and propagate W3C TRACEPARENT."""
+
+    def __init__(self, inner, sink, raw_host):
+        self._inner = inner
+        self._sink = sink
+        self._raw = raw_host
+        self.root = getattr(inner, "root", None)
+        self.last_check_reason = ""
+
+    def scheduled_events(self):
+        return self._inner.scheduled_events()
+
+    def confined(self, rel):
+        return self._inner.confined(rel)
+
+    def verify_signed(self, event, signer):
+        return self._inner.verify_signed(event, signer)
+
+    def run_check(self, name, key, evidence, rungs=None):
+        ok = self._inner.run_check(name, key, evidence, rungs)
+        self.last_check_reason = getattr(self._inner, "last_check_reason", "")
+        return ok
+
+    def change(self):
+        fn = getattr(self._inner, "change", None)
+        return fn() if fn else {"head": None, "worktree": None}
+
+    def _effective_harness(self, key, role):
+        fn = getattr(self._raw, "_role_stack_entry", None)
+        entry = fn(key, role) if callable(fn) else None
+        if isinstance(entry, dict) and isinstance(entry.get("harness"), str):
+            return entry["harness"]
+        raw_env = getattr(self._raw, "env", None)
+        if isinstance(raw_env, dict) and isinstance(raw_env.get("ORG_HARNESS"), str):
+            return raw_env["ORG_HARNESS"]
+        return None
+
+    def _set_tp(self, tp):
+        fn = getattr(self._raw, "set_traceparent", None)
+        if callable(fn):
+            fn(tp)
+
+    def run_step(self, req):
+        model = _argv_flag(req.argv, "--model") if req.command == "agent-run" else None
+        harness = self._effective_harness(req.key, req.role) if req.command == "agent-run" else None
+        tp = self._sink.start_step(
+            req.run_id, req.key, command=req.command, role=req.role or None, model=model, harness=harness
+        )
+        self._set_tp(tp)
+        try:
+            out = self._inner.run_step(req)
+        except BaseException as exc:
+            self._sink.finish_step(
+                req.run_id, req.key, status="failed", role=req.role or None, model=model, harness=harness,
+                error=str(exc) or type(exc).__name__,
+            )
+            raise
+        finally:
+            self._set_tp(None)
+        cost_usd = input_tokens = output_tokens = None
+        if req.command == "agent-run" and isinstance(out.output, dict):
+            cost = out.output.get("cost")
+            if isinstance(cost, dict):
+                cost_usd = cost.get("usd")
+                input_tokens = cost.get("input_tokens")
+                output_tokens = cost.get("output_tokens")
+        ok = out.exit_code == 0 and not out.error and not out.timed_out
+        self._sink.finish_step(
+            req.run_id,
+            req.key,
+            status="done" if ok else "failed",
+            duration_s=out.duration,
+            cost_usd=cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model=model,
+            harness=harness,
+            role=req.role or None,
+            error=None if ok else (out.error or ("timeout" if out.timed_out else f"exit {out.exit_code}")),
+        )
+        return out
+
+    def run_judge(self, req):
+        step_key = f"{req.key}#judge-{req.item}"
+        model = _argv_flag(req.argv, "--model")
+        harness = self._effective_harness(req.key, req.role)
+        tp = self._sink.start_step(
+            req.run_id, step_key, command="agent-run", role=req.role or None, model=model, harness=harness
+        )
+        self._set_tp(tp)
+        try:
+            reply = self._inner.run_judge(req)
+        except BaseException as exc:
+            self._sink.finish_step(
+                req.run_id, step_key, status="failed", role=req.role or None, model=model, harness=harness,
+                is_judge=True, error=str(exc) or type(exc).__name__,
+            )
+            raise
+        finally:
+            self._set_tp(None)
+        cost_usd = input_tokens = output_tokens = duration_s = None
+        if isinstance(reply, dict) and isinstance(reply.get("cost"), dict):
+            c = reply["cost"]
+            cost_usd = c.get("usd")
+            input_tokens = c.get("input_tokens")
+            output_tokens = c.get("output_tokens")
+            duration_s = c.get("seconds")
+        ok = reply is not None
+        self._sink.finish_step(
+            req.run_id,
+            step_key,
+            status="done" if ok else "failed",
+            duration_s=duration_s,
+            cost_usd=cost_usd,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model=model,
+            harness=harness,
+            role=req.role or None,
+            is_judge=True,
+            error=None if ok else "no verdict",
+        )
+        return reply
+
+
 class _JournalHost:
     """Answers host calls from the ledger while it holds an answer, else asks the live host and records it.
 
@@ -1325,7 +1479,15 @@ class OrgProcessHost(it.ProcessHost):
         self.stack = {"bin-env": {}, "roles": {}}
         self.policies = {}
         self._workflow_of = lambda key: None
+        self._tp_local = threading.local()
         os.makedirs(self.session_dir, exist_ok=True)
+
+    def set_traceparent(self, traceparent):
+        """Bind or clear the active thread-local W3C traceparent propagated to child subprocesses."""
+        self._tp_local.value = traceparent
+
+    def _current_traceparent(self):
+        return getattr(self._tp_local, "value", None)
 
     def bind_stack(self, stack, workflow_of):
         """The stack data (a plain dict: `bin-env` and `roles`, already checked) and a key-to-workflow function."""
@@ -1381,10 +1543,45 @@ class OrgProcessHost(it.ProcessHost):
         except (ProcessLookupError, PermissionError, OSError):
             pass
 
+    def _role_stack_entry(self, key, role):
+        wf = self._workflow_of(key)
+        if not wf or not role:
+            return None
+        wf_roles = (self.stack.get("roles") or {}).get(wf)
+        entry = wf_roles.get(role) if isinstance(wf_roles, dict) else None
+        return entry if isinstance(entry, dict) else None
+
     def _env(self, req, item=None):
         env = {"PATH": os.environ.get("PATH", ""), "ORG_ROOT": self.root, "ORG_RUN": req.run_id, "ORG_KEY": req.key,
                "ORG_SESSION_DIR": self.session_dir}
         env.update({k: v for k, v in self.env.items() if k.startswith("ORG_") and k not in env})
+        role_cfg = self._role_stack_entry(req.key, getattr(req, "role", None))
+        if role_cfg:
+            if "harness" in role_cfg:
+                env["ORG_HARNESS"] = role_cfg["harness"]
+                if role_cfg["harness"] != "openai-compat":
+                    for openai_var in (
+                        "ORG_OPENAI_BASE_URL",
+                        "ORG_OPENAI_MODEL",
+                        "ORG_OPENAI_INPUT_USD_PER_1M",
+                        "ORG_OPENAI_OUTPUT_USD_PER_1M",
+                    ):
+                        env.pop(openai_var, None)
+            if "base_url" in role_cfg:
+                env["ORG_OPENAI_BASE_URL"] = role_cfg["base_url"]
+            if "sandbox" in role_cfg:
+                env["ORG_SANDBOX"] = role_cfg["sandbox"]
+                if role_cfg["sandbox"] == "none":
+                    env.pop("ORG_SANDBOX_TEMPLATE", None)
+            if "sandbox_template" in role_cfg:
+                env["ORG_SANDBOX_TEMPLATE"] = role_cfg["sandbox_template"]
+            if "input_usd_per_1m" in role_cfg:
+                env["ORG_OPENAI_INPUT_USD_PER_1M"] = str(role_cfg["input_usd_per_1m"])
+            if "output_usd_per_1m" in role_cfg:
+                env["ORG_OPENAI_OUTPUT_USD_PER_1M"] = str(role_cfg["output_usd_per_1m"])
+        tp = self._current_traceparent()
+        if tp:
+            env["TRACEPARENT"] = tp
         if item is not None:
             env["ORG_ITEM"] = str(item)
         return env
@@ -1498,6 +1695,9 @@ class OrgProcessHost(it.ProcessHost):
     def run_step(self, req):
         if req.command != "agent-run":
             env = self._bin_env(req.key, getattr(req, "workflow", None))
+            tp = self._current_traceparent()
+            if tp:
+                env["TRACEPARENT"] = tp
             if isinstance(req.run_id, str) and it.RUN_ID.fullmatch(req.run_id):
                 ev_dir = os.path.join(self.session_dir, "evidence", req.run_id)
                 os.makedirs(ev_dir, mode=0o700, exist_ok=True)
@@ -1555,6 +1755,32 @@ class OrgProcessHost(it.ProcessHost):
 
 
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")  # an argv value: no space, never a flag
+STACK_ROLE_KEYS = (
+    "tools",
+    "workdir",
+    "model",
+    "harness",
+    "base_url",
+    "sandbox",
+    "sandbox_template",
+    "input_usd_per_1m",
+    "output_usd_per_1m",
+)
+STACK_HARNESSES = ("claude-code", "openai-compat", "scripted")
+STACK_SANDBOXES = ("none", "sandy")
+SANDBOX_TEMPLATE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _http_url_ok(value):
+    if not isinstance(value, str) or not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return False
+    parsed = urllib.parse.urlparse(value)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _finite_nonneg(value):
+    return (not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(value) and value >= 0)
 
 
 def _env_name_ok(name):
@@ -1596,10 +1822,31 @@ def validate_stack(stack, manifest):
             if not isinstance(entry, dict):
                 return at, "must be a map"
             for key in entry:
-                if key not in ("tools", "workdir", "model"):
+                if key not in STACK_ROLE_KEYS:
                     return f"{at}.{key}", "unknown key"
             if "model" in entry and not (isinstance(entry["model"], str) and MODEL_ID.fullmatch(entry["model"])):
                 return f"{at}.model", "must be a model id"
+            if "harness" in entry and (not isinstance(entry["harness"], str) or entry["harness"] not in STACK_HARNESSES):
+                return f"{at}.harness", f"must be one of {', '.join(STACK_HARNESSES)}"
+            if "base_url" in entry:
+                if not _http_url_ok(entry["base_url"]):
+                    return f"{at}.base_url", "must be an http(s) URL without whitespace"
+                if entry.get("harness") != "openai-compat":
+                    return f"{at}.base_url", "requires harness 'openai-compat'"
+            if "sandbox" in entry and (not isinstance(entry["sandbox"], str) or entry["sandbox"] not in STACK_SANDBOXES):
+                return f"{at}.sandbox", f"must be one of {', '.join(STACK_SANDBOXES)}"
+            if "sandbox_template" in entry:
+                tmpl = entry["sandbox_template"]
+                if not (isinstance(tmpl, str) and SANDBOX_TEMPLATE_RE.fullmatch(tmpl)):
+                    return f"{at}.sandbox_template", "must be a safe template identifier"
+                if entry.get("sandbox") == "none":
+                    return f"{at}.sandbox_template", "cannot be set when sandbox is 'none'"
+            for rate_key in ("input_usd_per_1m", "output_usd_per_1m"):
+                if rate_key in entry:
+                    if not _finite_nonneg(entry[rate_key]):
+                        return f"{at}.{rate_key}", "must be a finite non-negative number"
+                    if entry.get("harness") != "openai-compat":
+                        return f"{at}.{rate_key}", "requires harness 'openai-compat'"
             tools = entry.get("tools", [])
             if not isinstance(tools, list):
                 return f"{at}.tools", "must be a list"
@@ -2018,7 +2265,7 @@ class OrgRuntime:
                  proposer_role="improver", collector=None, clock=time.monotonic, sleep=time.sleep, poll=1.0,
                  root_id=None, allow_run_id=False, used_ids_path=None, registry=None,
                  shadow_records=None, shadow_ledgers=None, engine_dir=None, stack_path=None,
-                 allow_legacy_flat=False, require_engine_snapshot=False):
+                 allow_legacy_flat=False, require_engine_snapshot=False, telemetry=None):
         if not isinstance(ledger_key, (bytes, bytearray)) or len(ledger_key) < MIN_KEY:
             raise ValueError(f"the ledger key must be at least {MIN_KEY} bytes")
         if proposer_rungs is not None and "frozen" in proposer_rungs:
@@ -2040,6 +2287,7 @@ class OrgRuntime:
         self.stack_path = str(stack_path) if stack_path is not None else None
         self.allow_legacy_flat = bool(allow_legacy_flat)
         self.require_engine_snapshot = bool(require_engine_snapshot)
+        self.telemetry = telemetry
 
     # -- load
 
@@ -2317,10 +2565,18 @@ class OrgRuntime:
             engine_dir=self.engine_dir,
             engine_files=(loaded.engine.files if loaded.engine is not None else None),
         )
-        jhost = _JournalHost(verified, self.ring, ledger, journal, fed)
+        tel = None if readonly else (self.telemetry if self.telemetry is not None and self.telemetry.enabled else None)
+        live_host = _TelemetryHost(verified, tel, self.host) if tel is not None else verified
+        jhost = _JournalHost(live_host, self.ring, ledger, journal, fed)
         interp = it.Interpreter(workflows, jhost, catalog=catalog, manifest=manifest, stack=loaded.stack)
         run = _OrgRun(interp, rid, ledger, recorded_ids)
-        tee = _Tee(ledger, existing, collect, lambda e: collect(e, done=rows_after.get(e["seq"], set())), annotate)
+
+        def on_new_event(e):
+            if tel is not None and e.get("kind") == "escalation":
+                tel.record_escalation(rid, reason=e.get("reason"), to=e.get("to"), key=e.get("key"))
+            collect(e)
+
+        tee = _Tee(ledger, existing, on_new_event, lambda e: collect(e, done=rows_after.get(e["seq"], set())), annotate)
         run.events = tee
         if feed is not None:
             replay_end = existing[-1]["t"] if existing else None
@@ -2331,10 +2587,21 @@ class OrgRuntime:
             jhost.sched = sched
         self._catalog, self._run_id = catalog, rid
         self._ledger = None if readonly else ledger
+        if tel is not None:
+            kaneo_task_id, unit_id = _extract_correlation(inp)
+            tel.start_run(rid, name, kaneo_task_id=kaneo_task_id, unit_id=unit_id)
+        run_status, run_error = "failed", None
         try:
             res = run.execute(name, inp)
+            run_status = res.status
+            run_error = "; ".join(res.errors) if getattr(res, "errors", None) else None
+        except BaseException as exc:
+            run_error = str(exc) or type(exc).__name__
+            raise
         finally:
             tee.closed = True  # a crash writes nothing more; neither does unwinding after one
+            if tel is not None:
+                tel.finish_run(rid, status=run_status, error=run_error)
         if readonly:
             self._check_run_end(ledger, catalog)
         else:

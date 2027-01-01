@@ -61,6 +61,7 @@ import assemble as asm  # noqa: E402
 import core_version as cv  # noqa: E402
 import dispatcher as dp  # noqa: E402
 import org_runtime as ort  # noqa: E402
+import telemetry  # noqa: E402
 
 try:
     import fcntl
@@ -484,12 +485,17 @@ def _serve_locked(args, host, verifier, clock, sleep, root, state, inbox, engine
     start = _Inbox(inbox, "start", ring, key)
     decisions = _Inbox(inbox, "decision", ring, key)
     decisions.closed = args.once  # with no timer left, nothing can wake a run that must not wait for the inbox
+    try:
+        tel = telemetry.TelemetrySink.from_env()
+    except ValueError as e:
+        raise Refused(f"telemetry: {e}") from None
 
     def make_runtime(ledger_path):
         rt = ort.OrgRuntime(root, ledger_path=ledger_path, ledger_key=key, ring=ring, host=host, snapshots=store,
                             frozen=frozen, clock=clock, sleep=sleep, poll=args.poll, engine_dir=engine_dir,
                             stack_path=stack_path, allow_legacy_flat=allow_legacy_flat,
-                            require_engine_snapshot=require_engine_snap)
+                            require_engine_snapshot=require_engine_snap,
+                            telemetry=tel if tel.enabled else None)
         return _LiveRun(rt, decisions, ledger_path)
 
     disp = dp.Dispatcher(root, os.path.join(state, STATE_FILE), os.path.join(state, "ledgers"), make_runtime)
