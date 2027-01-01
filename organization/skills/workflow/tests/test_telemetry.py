@@ -364,3 +364,116 @@ def test_telemetry_rejects_non_http_schemes_and_child_env_allows_traceparent():
     )
     assert env["TRACEPARENT"] == "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
     assert env["TRACESTATE"] == "k=v"
+
+
+def test_telemetry_from_env_and_runtime_escalation_hook(tmp_path):
+    """AT: TelemetrySink.from_env reads token files; OrgRuntime forwards live workflow escalations."""
+    assert telemetry.TelemetrySink.from_env({}).enabled is False
+    tok_file = tmp_path / "otlp.token"
+    tok_file.write_text("file-bearer-token\n", encoding="utf-8")
+
+    root, _ = _build_org_root(tmp_path, include_escalation=True)
+    with _CaptureServer() as srv:
+        sink = telemetry.TelemetrySink.from_env({
+            "ORG_OTLP_ENDPOINT": srv.base_url + "/v1/traces",
+            "ORG_OTLP_TOKEN_FILE": str(tok_file),
+            "ORG_INGEST_ENDPOINT": srv.base_url + "/api/v1/ingest/events",
+            "ORG_INGEST_TOKEN": "direct-ingest-tok",
+            "ORG_OTLP_SERVICE_NAME": "env-engine",
+            "ORG_TELEMETRY_TIMEOUT": "not-a-number",
+        })
+        assert sink.enabled is True
+        host = ort.OrgProcessHost(root, tmp_path / "sessions", env={})
+        rt = ort.OrgRuntime(
+            root,
+            ledger_path=tmp_path / "esc.ledger",
+            ledger_key=KEY,
+            ring=ort.KeyRing({}),
+            host=host,
+            snapshots=ort.UNENFORCED,
+            frozen=ort.NO_OUTSIDE,
+            allow_legacy_flat=True,
+            collector=lambda *a, **k: 1,
+            telemetry=sink,
+        )
+        res = rt.run("delivery", input={"event": {"data": {"kaneo_task_id": "t-99", "unit_id": "u-3"}}})
+        assert res.status != "success"
+
+    otlp_reqs = [r for r in srv.requests if r["path"] == "/v1/traces"]
+    assert otlp_reqs and all(r["auth"] == "Bearer file-bearer-token" for r in otlp_reqs)
+    ingest_events = [ev for r in srv.requests if r["path"] == "/api/v1/ingest/events" for ev in r["body"]]
+    assert any("EscalationObserved" in ev and ev["EscalationObserved"]["reason"] == "blocker" for ev in ingest_events)
+    assert any(
+        "RunStepObserved" in ev and ev["RunStepObserved"]["kaneo_task_id"] == "t-99"
+        for ev in ingest_events
+    )
+
+
+def test_telemetry_host_records_model_step_and_judge_cost():
+    """Unit: _TelemetryHost records cost/tokens on agent-run steps and judge invocations."""
+    class FakeHost:
+        def __init__(self):
+            self.env = {"ORG_HARNESS": "openai-compat"}
+            self.root = "/tmp"
+            self.tps = []
+
+        def set_traceparent(self, tp):
+            self.tps.append(tp)
+
+        def run_step(self, req):
+            return it.StepOutcome(
+                exit_code=0,
+                output={"cost": {"usd": 0.015, "input_tokens": 500, "output_tokens": 100}},
+                duration=0.4,
+            )
+
+        def run_judge(self, req):
+            return {
+                "invocation": req.invocation,
+                "type": "org.rubric-verdict",
+                "data": {"verdict": "pass"},
+                "cost": {"usd": 0.005, "input_tokens": 200, "output_tokens": 50, "seconds": 0.2},
+            }
+
+    with _CaptureServer() as srv:
+        sink = telemetry.TelemetrySink(otlp_endpoint=srv.base_url, ingest_endpoint=srv.base_url)
+        sink.start_run("run-judge-1", "delivery")
+        raw = FakeHost()
+        wrapped = ort._TelemetryHost(raw, sink, raw)
+        step_req = it.StepRequest(
+            key="build",
+            rel="build",
+            path="build",
+            command="agent-run",
+            arguments=[],
+            argv=["agent-run", "--role", "builder", "--brief", "briefs/b.md", "--model", "fast-1"],
+            role="builder",
+            brief="briefs/b.md",
+            by="model",
+            input={},
+            limit=60,
+            run_id="run-judge-1",
+        )
+        wrapped.run_step(step_req)
+        judge_req = it.JudgeRequest(
+            key="build",
+            item=0,
+            role="reviewer",
+            rubric="criteria/r.md",
+            argv=["agent-run", "--role", "reviewer", "--brief", "criteria/r.md", "--model", "judge-1"],
+            input_file="",
+            run_id="run-judge-1",
+            invocation=1,
+        )
+        wrapped.run_judge(judge_req)
+        sink.finish_run("run-judge-1", status="success")
+
+    # TRACEPARENT was bound before and cleared after each call
+    assert any(tp and TRACEPARENT_RE.fullmatch(tp) for tp in raw.tps)
+    assert raw.tps[-1] is None
+    ingest_events = [ev for r in srv.requests if r["path"] == "/api/v1/ingest/events" for ev in r["body"]]
+    calls = [c for ev in ingest_events if "SessionCallsBatchObserved" in ev for c in ev["SessionCallsBatchObserved"]["calls"]]
+    assert len(calls) == 2
+    assert calls[0]["model"] == "fast-1" and calls[0]["is_judge"] is False
+    assert calls[1]["model"] == "judge-1" and calls[1]["is_judge"] is True
+

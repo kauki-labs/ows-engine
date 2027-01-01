@@ -23,3 +23,24 @@ nix build .#ows-engine
 # Build the x86_64-linux OCI container image
 nix build .#packages.x86_64-linux.ows-engine-image
 ```
+
+## Runtime configuration
+
+### Per-role routing (`stack.yaml` / `stack.json`)
+
+Each entry under `roles.<workflow>.<role>` supports:
+
+- `tools`, `workdir`, `model`
+- `harness`: `claude-code`, `openai-compat`, or `scripted` (with `ORG_TEST_HARNESS=1`)
+- `base_url`: `http(s)` base URL for `openai-compat`
+- `sandbox`: `none` or `sandy`, plus `sandbox_template`
+- `input_usd_per_1m`, `output_usd_per_1m`: finite non-negative token pricing for `openai-compat`
+
+### OTLP telemetry and push-ingest
+
+Set environment variables on `ows-engine serve` (fail-open, disabled when unset, never invoked on `replay()`):
+
+- `ORG_OTLP_ENDPOINT`, `ORG_OTLP_TOKEN` / `ORG_OTLP_TOKEN_FILE`, `ORG_OTLP_SERVICE_NAME` (default `ows-engine`), `ORG_OTLP_RUN_ID_ATTR`
+- `ORG_INGEST_ENDPOINT`, `ORG_INGEST_TOKEN` / `ORG_INGEST_TOKEN_FILE`
+- `ORG_TELEMETRY_CA_FILE`, `ORG_TELEMETRY_TIMEOUT` (default `5.0`)
+- Active step spans propagate W3C `TRACEPARENT` to child `agent-run` and `bin/` subprocesses.

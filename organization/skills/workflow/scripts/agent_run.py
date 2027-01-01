@@ -71,7 +71,7 @@ VERDICT_LINE = re.compile(r"^\s*[*_`]*\s*VERDICT:\s*(pass|fail)\s*[*_`]*\.?\s*$"
 VERDICT_ANY = re.compile(r"\bVERDICT:\s*(pass|fail)\b", re.IGNORECASE)
 DEFAULT_TIMEOUT = 3000  # below the 1 hour step limit, so the program kills its child before the runtime does
 CHILD_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TERM", "HOME", "TMPDIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
-                   "CLAUDE_CODE_OAUTH_TOKEN")
+                   "CLAUDE_CODE_OAUTH_TOKEN", "TRACEPARENT", "TRACESTATE")
 # Flags read from `claude --help` (2.1.311); not run here. --safe-mode: no CLAUDE.md, skills, plugins, hooks, MCP
 # servers or custom commands, auth still works (--bare would drop OAuth and keychain).
 ISOLATION_FLAGS = ("--safe-mode", "--strict-mcp-config", "--disable-slash-commands")
