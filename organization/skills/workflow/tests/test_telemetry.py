@@ -95,7 +95,7 @@ def _build_org_root(tmp_path, *, include_escalation=False):
 
     traceparent_out = tmp_path / "captured_traceparent.txt"
     (root / "bin" / "probe").write_text(
-        "#!/usr/bin/env python3\n"
+        f"#!{sys.executable}\n"
         "import json, os, pathlib\n"
         f"pathlib.Path({str(traceparent_out)!r}).write_text(os.environ.get('TRACEPARENT', ''), encoding='utf-8')\n"
         "print(json.dumps({'ok': True}))\n",
