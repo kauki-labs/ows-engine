@@ -73,8 +73,11 @@
             pkgs.bashInteractive
           ];
           extraCommands = ''
-            mkdir -p tmp var/lib/ows-engine
+            mkdir -p tmp var/lib/ows-engine usr/bin bin etc/ssl/certs
             chmod 1777 tmp
+            ln -sf ${pkgs.coreutils}/bin/env usr/bin/env
+            ln -sf ${pkgs.bashInteractive}/bin/bash bin/sh
+            ln -sf ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt etc/ssl/certs/ca-bundle.crt
           '';
           config = {
             Entrypoint = [ "${orgCore}/bin/ows-engine" ];
@@ -153,6 +156,31 @@
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           oci-image = owsEngineImage;
+          oci-layout-check =
+            pkgs.runCommand "ows-engine-oci-layout-check"
+              {
+                nativeBuildInputs = [ pyYaml ];
+              }
+              ''
+                python3 - "${owsEngineImage}" <<'PY'
+                import sys, tarfile
+                image_tar = sys.argv[1]
+                entries = set()
+                with tarfile.open(image_tar, "r:*") as outer:
+                    for m in outer.getmembers():
+                        if m.name.endswith(".tar") and m.isfile():
+                            f = outer.extractfile(m)
+                            if f is None:
+                                continue
+                            with tarfile.open(fileobj=f, mode="r:*") as layer:
+                                for lm in layer.getmembers():
+                                    entries.add(lm.name.lstrip("./"))
+                for req in ("usr/bin/env", "bin/sh", "etc/ssl/certs/ca-bundle.crt"):
+                    assert req in entries, f"missing {req} in OCI image layers"
+                print("ok: OCI image contains usr/bin/env, bin/sh, etc/ssl/certs/ca-bundle.crt")
+                PY
+                touch $out
+              '';
         };
 
         devShells.default = pkgs.mkShell {
