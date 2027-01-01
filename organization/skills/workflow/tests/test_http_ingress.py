@@ -454,6 +454,27 @@ def test_openai_compat_forwards_traceparent_and_rejects_bad_ca_file(tmp_path):
     assert out["result"] == "ok"
     assert captured["headers"].get("traceparent") == tp
 
+    # Malformed/CRLF TRACEPARENT must be silently dropped (never crash or inject headers)
+    captured.clear()
+    bad_adapter = agent_run._make_adapter({
+        "ORG_HARNESS": "openai-compat",
+        "ORG_OPENAI_BASE_URL": "https://api.openai.com/v1",
+        "ORG_OPENAI_API_KEY": "sk-test",
+        "TRACEPARENT": "00-bad\r\nX-Injected: yes",
+    })
+    bad_adapter.opener = fake_opener
+    out2 = bad_adapter.call("run", {
+        "role": "worker",
+        "brief": "hello",
+        "context": [],
+        "task": {"run": "run-1", "task": "step1"},
+        "tools": [],
+        "isolated": False,
+        "trust": "trusted",
+    })
+    assert out2["result"] == "ok"
+    assert "traceparent" not in captured["headers"]
+
     # Missing/unreadable CA file must fail closed with PortError("harness-unavailable", ...)
     with pytest.raises(PortError) as ei:
         agent_run._make_adapter({
@@ -514,4 +535,42 @@ def test_http_ingress_unit_edge_cases(tmp_path):
         assert code == 400
     finally:
         srv.close()
+
+    # Dynamic auth token file rotation without restarting server
+    tok_file = tmp_path / "rot.token"
+    tok_file.write_text("token-v1\n")
+    rot_srv = http_ingress.InboxHTTPServer(
+        "127.0.0.1:0",
+        inbox_dir=str(inbox),
+        status_provider=lambda: {"pairs": [], "refusals": []},
+        auth_token_file=str(tok_file),
+    )
+    rot_srv.start()
+    try:
+        host, port = rot_srv.server_address
+        base = f"http://{host}:{port}"
+        code, _ = _http_req(f"{base}/v1/status", headers={"Authorization": "Bearer token-v1"})
+        assert code == 200
+        tok_file.write_text("token-v2\n")
+        code, _ = _http_req(f"{base}/v1/status", headers={"Authorization": "Bearer token-v1"})
+        assert code == 401
+        code, _ = _http_req(f"{base}/v1/status", headers={"Authorization": "Bearer token-v2"})
+        assert code == 200
+    finally:
+        rot_srv.close()
+
+    # IPv6 address family selection
+    v4 = http_ingress._ThreadedServer(("127.0.0.1", 0), http_ingress.BaseHTTPRequestHandler)
+    try:
+        assert v4.address_family == socket.AF_INET
+    finally:
+        v4.server_close()
+    try:
+        v6 = http_ingress._ThreadedServer(("::1", 0), http_ingress.BaseHTTPRequestHandler)
+        try:
+            assert v6.address_family == socket.AF_INET6
+        finally:
+            v6.server_close()
+    except OSError:
+        pass
 

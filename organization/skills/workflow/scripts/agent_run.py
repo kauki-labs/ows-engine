@@ -80,6 +80,7 @@ ALLOWED_TOOLS = ("Read", "Grep", "Glob", "Edit", "Write", "Bash")
 READ_TOOLS = ("Read", "Grep", "Glob")
 FROZEN_PARTS = ("checks/", "bin/", "collectors/", "criteria/", "workflows/", "schemas/")  # spec 7.8
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+TRACEPARENT_RE = re.compile(r"^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$", re.IGNORECASE)
 POLICY_ENV = "AGENTS_POLICY_GLOBAL"  # read by the harness policy loader; set only from ORG_POLICY_FILE (spec 8.7)
 
 
@@ -404,7 +405,8 @@ class OpenAICompatAdapter(_Adapter):
         self.input_usd_per_1m = in_rate
         self.output_usd_per_1m = out_rate
         self.ssl_ctx = ssl_ctx
-        self.traceparent = traceparent.strip() if isinstance(traceparent, str) and traceparent.strip() else None
+        tp = traceparent.strip() if isinstance(traceparent, str) else ""
+        self.traceparent = tp.lower() if TRACEPARENT_RE.fullmatch(tp) else None
         self.opener = opener or urllib.request.urlopen
 
     def call(self, op, inp):

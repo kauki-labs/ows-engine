@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -25,6 +26,7 @@ import dispatcher as dp
 __all__ = ("InboxHTTPServer", "parse_listen_addr", "resolve_auth_token", "DEFAULT_MAX_BODY_BYTES")
 
 DEFAULT_MAX_BODY_BYTES = 256 * 1024  # 256 KiB
+DEFAULT_SOCKET_TIMEOUT = 15.0
 
 
 def _reject_constant(name):
@@ -116,6 +118,11 @@ class _ThreadedServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
+    def __init__(self, server_address, RequestHandlerClass):
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(server_address, RequestHandlerClass)
+
 
 class InboxHTTPServer:
     """Background HTTP(S) server that writes validated events/decisions into `--inbox`."""
@@ -154,6 +161,7 @@ class InboxHTTPServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = DEFAULT_SOCKET_TIMEOUT
 
             def log_message(self, format, *args):  # noqa: A002
                 return
