@@ -126,7 +126,7 @@ def test_decide_posts_signed_decision_over_https_to_http_ingress(tmp_path, monke
         ])
         assert rc == 0
         resp = json.loads(capsys.readouterr().out)
-        assert resp["status"] == "accepted"
+        assert resp["status"] == "queued"
         assert wake.is_set()
         files = list(inbox.glob("*.json"))
         assert len(files) == 1
