@@ -115,6 +115,7 @@
                   pyTest
                   pkgs.git
                   pkgs.openssh
+                  pkgs.openssl
                   pkgs.coreutils
                 ];
               }

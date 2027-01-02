@@ -1573,8 +1573,13 @@ class OrgProcessHost(it.ProcessHost):
                 env["ORG_SANDBOX"] = role_cfg["sandbox"]
                 if role_cfg["sandbox"] == "none":
                     env.pop("ORG_SANDBOX_TEMPLATE", None)
+                    env.pop("ORG_SANDYD_PROFILE", None)
+                elif role_cfg["sandbox"] == "sandy":
+                    env.pop("ORG_SANDYD_PROFILE", None)
             if "sandbox_template" in role_cfg:
                 env["ORG_SANDBOX_TEMPLATE"] = role_cfg["sandbox_template"]
+            if "sandbox_profile" in role_cfg:
+                env["ORG_SANDYD_PROFILE"] = role_cfg["sandbox_profile"]
             if "input_usd_per_1m" in role_cfg:
                 env["ORG_OPENAI_INPUT_USD_PER_1M"] = str(role_cfg["input_usd_per_1m"])
             if "output_usd_per_1m" in role_cfg:
@@ -1582,6 +1587,10 @@ class OrgProcessHost(it.ProcessHost):
         tp = self._current_traceparent()
         if tp:
             env["TRACEPARENT"] = tp
+        limit = getattr(req, "limit", None)
+        if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+            step_timeout = max(1, int(limit) - 5) if limit > 10 else max(1, int(limit))
+            env["ORG_STEP_TIMEOUT"] = str(step_timeout)
         if item is not None:
             env["ORG_ITEM"] = str(item)
         return env
@@ -1763,12 +1772,14 @@ STACK_ROLE_KEYS = (
     "base_url",
     "sandbox",
     "sandbox_template",
+    "sandbox_profile",
     "input_usd_per_1m",
     "output_usd_per_1m",
 )
 STACK_HARNESSES = ("claude-code", "openai-compat", "scripted")
-STACK_SANDBOXES = ("none", "sandy")
-SANDBOX_TEMPLATE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+STACK_SANDBOXES = ("none", "sandy", "sandyd")
+SANDBOX_TEMPLATE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+SANDBOX_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _http_url_ok(value):
@@ -1837,10 +1848,16 @@ def validate_stack(stack, manifest):
                 return f"{at}.sandbox", f"must be one of {', '.join(STACK_SANDBOXES)}"
             if "sandbox_template" in entry:
                 tmpl = entry["sandbox_template"]
-                if not (isinstance(tmpl, str) and SANDBOX_TEMPLATE_RE.fullmatch(tmpl)):
+                if not (isinstance(tmpl, str) and SANDBOX_TEMPLATE_RE.fullmatch(tmpl) and ".." not in tmpl):
                     return f"{at}.sandbox_template", "must be a safe template identifier"
                 if entry.get("sandbox") == "none":
                     return f"{at}.sandbox_template", "cannot be set when sandbox is 'none'"
+            if "sandbox_profile" in entry:
+                prof = entry["sandbox_profile"]
+                if not (isinstance(prof, str) and SANDBOX_PROFILE_RE.fullmatch(prof)):
+                    return f"{at}.sandbox_profile", "must be a safe profile identifier"
+                if entry.get("sandbox") != "sandyd":
+                    return f"{at}.sandbox_profile", "requires sandbox 'sandyd'"
             for rate_key in ("input_usd_per_1m", "output_usd_per_1m"):
                 if rate_key in entry:
                     if not _finite_nonneg(entry[rate_key]):

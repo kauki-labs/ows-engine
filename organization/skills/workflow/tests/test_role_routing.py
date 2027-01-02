@@ -51,7 +51,10 @@ def test_validate_stack_accepts_per_role_routing_fields():
                     "workdir": "WORK",
                 },
                 "reviewer": {
-                    "harness": "scripted",
+                    "harness": "claude-code",
+                    "sandbox": "sandyd",
+                    "sandbox_template": "profile:claude",
+                    "sandbox_profile": "forge-rw",
                     "tools": ["Read", "Grep"],
                 },
             }
@@ -72,7 +75,12 @@ def test_validate_stack_accepts_per_role_routing_fields():
         ({"sandbox": "docker"}, "roles.delivery.advisor.sandbox"),
         ({"sandbox": "sandy", "sandbox_template": "--evil-flag"}, "roles.delivery.advisor.sandbox_template"),
         ({"sandbox": "sandy", "sandbox_template": "../escape"}, "roles.delivery.advisor.sandbox_template"),
+        ({"sandbox": "sandyd", "sandbox_template": "a/../b"}, "roles.delivery.advisor.sandbox_template"),
         ({"sandbox": "none", "sandbox_template": "dev-rust"}, "roles.delivery.advisor.sandbox_template"),
+        ({"sandbox": "none", "sandbox_profile": "forge-rw"}, "roles.delivery.advisor.sandbox_profile"),
+        ({"sandbox": "sandy", "sandbox_profile": "forge-rw"}, "roles.delivery.advisor.sandbox_profile"),
+        ({"sandbox": "sandyd", "sandbox_profile": "--evil"}, "roles.delivery.advisor.sandbox_profile"),
+        ({"sandbox_profile": "forge-rw"}, "roles.delivery.advisor.sandbox_profile"),
         ({"harness": "openai-compat", "input_usd_per_1m": -0.1}, "roles.delivery.advisor.input_usd_per_1m"),
         ({"harness": "openai-compat", "input_usd_per_1m": True}, "roles.delivery.advisor.input_usd_per_1m"),
         ({"input_usd_per_1m": 0.25}, "roles.delivery.advisor.input_usd_per_1m"),
@@ -192,3 +200,60 @@ def test_org_process_host_routes_distinct_harness_and_sandbox_per_role(tmp_path)
     assert judge_env["ORG_OPENAI_BASE_URL"] == "https://judge.example.com/v1"
     assert judge_env["ORG_SANDBOX"] == "none"
     assert judge_env["ORG_ITEM"] == "0"
+
+
+def test_org_process_host_routes_sandyd_profile_and_clears_on_none(tmp_path):
+    """AT: OrgProcessHost injects ORG_SANDBOX=sandyd, template and ORG_SANDYD_PROFILE per role."""
+    root = tmp_path / "org-root"
+    root.mkdir()
+    sessions = tmp_path / "sessions"
+    host = ort.OrgProcessHost(
+        root,
+        sessions,
+        env={
+            "ORG_SANDBOX": "sandyd",
+            "ORG_SANDBOX_TEMPLATE": "profile:default",
+            "ORG_SANDYD_PROFILE": "default-profile",
+            "ORG_SANDYD_URL": "https://sandyd.example.com:8443",
+        },
+    )
+    stack = {
+        "bin-env": {},
+        "roles": {
+            "delivery": {
+                "builder": {
+                    "harness": "claude-code",
+                    "sandbox": "sandyd",
+                    "sandbox_template": "profile:claude",
+                    "sandbox_profile": "forge-rw",
+                },
+                "advisor": {
+                    "harness": "openai-compat",
+                    "sandbox": "none",
+                },
+            }
+        },
+    }
+    host.bind_stack(stack, lambda _key: "delivery")
+
+    b_req = it.StepRequest(
+        key="code", rel="code", path="code", command="agent-run", arguments=[],
+        argv=["agent-run", "--role", "builder", "--brief", "briefs/b.md"],
+        role="builder", brief="briefs/b.md", by="model", input={}, limit=60, run_id="run-12345678",
+    )
+    b_env = host._env(b_req)
+    assert b_env["ORG_HARNESS"] == "claude-code"
+    assert b_env["ORG_SANDBOX"] == "sandyd"
+    assert b_env["ORG_SANDBOX_TEMPLATE"] == "profile:claude"
+    assert b_env["ORG_SANDYD_PROFILE"] == "forge-rw"
+    assert b_env["ORG_SANDYD_URL"] == "https://sandyd.example.com:8443"
+
+    a_req = it.StepRequest(
+        key="advise", rel="advise", path="advise", command="agent-run", arguments=[],
+        argv=["agent-run", "--role", "advisor", "--brief", "briefs/a.md"],
+        role="advisor", brief="briefs/a.md", by="model", input={}, limit=60, run_id="run-12345678",
+    )
+    a_env = host._env(a_req)
+    assert a_env["ORG_SANDBOX"] == "none"
+    assert "ORG_SANDBOX_TEMPLATE" not in a_env
+    assert "ORG_SANDYD_PROFILE" not in a_env
