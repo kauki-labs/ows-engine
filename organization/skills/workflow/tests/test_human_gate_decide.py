@@ -36,7 +36,7 @@ def _gen_ed25519_keypair(tmp_path: Path):
 def test_decide_signs_verifiable_event_to_stdout_and_inbox(tmp_path, capsys):
     """AT: `ows-engine decide` signs an org.owner-decided event verified by KeyRing + SshKeygenVerifier."""
     key, pub = _gen_ed25519_keypair(tmp_path)
-    ring = ort.load_ring(f"owner {pub}\n", verifier=ort.SshKeygenVerifier())
+    ring = ort.load_ring(f"owner {pub}\n", verifier=ort.SshKeygenVerifier(ssh_keygen=shutil.which("ssh-keygen")))
 
     rc = org.main([
         "decide",
@@ -83,7 +83,7 @@ def test_decide_signs_verifiable_event_to_stdout_and_inbox(tmp_path, capsys):
 def test_decide_posts_signed_decision_over_https_to_http_ingress(tmp_path, monkeypatch, capsys):
     """AT: `ows-engine decide --url https://...` signs and POSTs to InboxHTTPServer /v1/decisions."""
     key, pub = _gen_ed25519_keypair(tmp_path)
-    ring = ort.load_ring(f"owner {pub}\n", verifier=ort.SshKeygenVerifier())
+    ring = ort.load_ring(f"owner {pub}\n", verifier=ort.SshKeygenVerifier(ssh_keygen=shutil.which("ssh-keygen")))
 
     cert = tmp_path / "srv.crt"
     srv_key = tmp_path / "srv.key"
