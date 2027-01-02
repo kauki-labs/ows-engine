@@ -38,12 +38,16 @@ Output: one JSON outcome on stdout (`outcome` in contracts/harness.json). Exit 0
 Every model call is timed and its cost recorded. A call whose adapter reports no usable cost is refused
 (`no-metric`). A refusal before the adapter runs (role, spawn, brief) starts no call and records nothing.
 """
+import base64
 import fcntl
 import hashlib
+import hmac
+import http.client
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -309,6 +313,365 @@ def build_sandbox_wrapper(env):
     return wrap
 
 
+_SANDYD_PIN_RE = re.compile(r"^[0-9a-f]{64}$")
+_SANDYD_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SANDYD_FLAKE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_SANDYD_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SANDYD_KINDS = ("topology", "nixos-module", "nixos-configuration")
+_SANDYD_ISOLATION = ("untrusted", "trusted")
+_SANDYD_PROMPT_CHUNK = 65536
+_SANDYD_MAX_MANIFEST_BYTES = 700_000
+_SANDYD_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_SANDYD_MAX_OUTPUT_PAGES = 128
+
+
+def _check_regular_file(path, label, *, require_0600=False):
+    if not path or not isinstance(path, str):
+        raise PortError("sandbox-unavailable", f"{label} is not set")
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise PortError("sandbox-unavailable", f"{label} cannot be read: {e.strerror or type(e).__name__}") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PortError("sandbox-unavailable", f"{label} must be a regular non-symlink file")
+    if require_0600 and (st.st_mode & 0o077):
+        raise PortError("sandbox-unavailable", f"{label} has loose permissions ({oct(st.st_mode & 0o777)})")
+
+
+def _parse_egress_allow(allow):
+    rules = []
+    for raw in allow or ():
+        item = str(raw).strip()
+        if not item:
+            continue
+        if any(ch.isspace() or ord(ch) < 32 for ch in item):
+            raise PortError("invalid-input", f"invalid egress destination {item!r}")
+        if ":" in item:
+            host, port_s = item.rsplit(":", 1)
+            if not port_s.isdigit():
+                raise PortError("invalid-input", f"invalid egress port in {item!r}")
+            port = int(port_s)
+        else:
+            host, port = item, 443
+        if not host or port < 1 or port > 65535:
+            raise PortError("invalid-input", f"invalid egress destination {item!r}")
+        rules.append({"host": host, "port": port})
+    return rules
+
+
+def _extract_framed_block(text, begin, end):
+    start = text.rfind(begin)
+    if start < 0:
+        return None
+    after = start + len(begin)
+    finish = text.find(end, after)
+    if finish < 0:
+        return None
+    payload = "".join(text[after:finish].split())
+    try:
+        return base64.b64decode(payload, validate=True).decode("utf-8", errors="replace")
+    except ValueError:
+        return None
+
+
+class SandydRunner:
+    """Runs an argv + stdin inside an ephemeral remote sandyd microVM over pinned mTLS."""
+
+    def __init__(self, *, host, port, pin_hex, cert_path, key_path, flake, kind=None, attr=None,
+                 profile=None, isolation="untrusted", poll_interval=1.0, requester=None):
+        self.host = host
+        self.port = port
+        self.pin_hex = pin_hex
+        self.cert_path = cert_path
+        self.key_path = key_path
+        self.flake = flake
+        self.kind = kind
+        self.attr = attr
+        self.profile = profile
+        self.isolation = isolation
+        self.poll_interval = poll_interval
+        self._requester = requester
+        self._allow = ()
+
+    def set_allow(self, allow):
+        self._allow = tuple(allow or ())
+
+    def _request(self, method, path, body=None, timeout=30.0):
+        if self._requester is not None:
+            return self._requester(method, path, body=body, timeout=timeout)
+        _check_regular_file(self.cert_path, "ORG_SANDYD_CLIENT_CERT")
+        _check_regular_file(self.key_path, "ORG_SANDYD_CLIENT_KEY", require_0600=True)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ctx.load_cert_chain(certfile=self.cert_path, keyfile=self.key_path)
+        except (OSError, ssl.SSLError) as e:
+            raise PortError("sandbox-unavailable", f"cannot load sandyd client credentials ({type(e).__name__})") from None
+        sock_timeout = max(1.0, min(30.0, float(timeout)))
+        tls = None
+        try:
+            raw = socket.create_connection((self.host, self.port), timeout=min(15.0, sock_timeout))
+            tls = ctx.wrap_socket(raw, server_hostname=self.host)
+            der = tls.getpeercert(binary_form=True)
+            if not der:
+                raise PortError("sandbox-unavailable", "sandyd presented no TLS certificate")
+            got = hashlib.sha256(der).hexdigest()
+            if not hmac.compare_digest(got, self.pin_hex):
+                raise PortError("sandbox-unavailable", "sandyd TLS pin mismatch")
+            conn = http.client.HTTPSConnection(self.host, self.port, timeout=sock_timeout)
+            conn.sock = tls
+            tls = None  # owned by conn now
+            headers = {"Host": f"{self.host}:{self.port}"}
+            payload = json.dumps(body).encode("utf-8") if body is not None else None
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+            try:
+                conn.request(method, path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read(_SANDYD_MAX_OUTPUT_BYTES + 1)
+                status = resp.status
+            finally:
+                conn.close()
+        except PortError:
+            if tls is not None:
+                try:
+                    tls.close()
+                except OSError:
+                    pass
+            raise
+        except (TimeoutError, socket.timeout):
+            raise subprocess.TimeoutExpired(["sandyd", path], timeout) from None
+        except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+            raise PortError("sandbox-unavailable", f"sandyd transport error ({type(e).__name__})") from None
+        finally:
+            if tls is not None:
+                try:
+                    tls.close()
+                except OSError:
+                    pass
+        if len(data) > _SANDYD_MAX_OUTPUT_BYTES:
+            raise PortError("harness-error", "sandyd response exceeded size cap")
+        text = data.decode("utf-8", errors="replace").strip()
+        if not text:
+            return status, {}
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise PortError("harness-error", f"sandyd returned non-JSON body (HTTP {status})") from None
+        if not isinstance(parsed, dict):
+            raise PortError("harness-error", f"sandyd returned unexpected JSON shape (HTTP {status})")
+        return status, parsed
+
+    def _cancel_best_effort(self, job_id):
+        try:
+            self._request("POST", f"/v1/jobs/{job_id}/cancel", None, timeout=10.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _drain_output(self, job_id, deadline):
+        offset = 0
+        chunks = []
+        total = 0
+        for _ in range(_SANDYD_MAX_OUTPUT_PAGES):
+            rem = max(1.0, deadline - time.monotonic())
+            status, doc = self._request("GET", f"/v1/jobs/{job_id}/output?offset={offset}&limit=65536", None,
+                                        timeout=min(30.0, rem))
+            if status == 404:
+                break
+            if status != 200:
+                raise PortError("harness-error", f"sandyd output read failed (HTTP {status})")
+            b64 = doc.get("data")
+            if isinstance(b64, str) and b64:
+                try:
+                    raw = base64.b64decode(b64, validate=True)
+                except ValueError:
+                    raise PortError("harness-error", "sandyd returned invalid base64 output") from None
+                total += len(raw)
+                if total > _SANDYD_MAX_OUTPUT_BYTES:
+                    raise PortError("harness-error", "sandyd job output exceeded size cap")
+                chunks.append(raw)
+            next_off = doc.get("next_offset")
+            done = bool(doc.get("done"))
+            if done or not isinstance(next_off, int) or next_off <= offset:
+                break
+            offset = next_off
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def __call__(self, argv, stdin, timeout, env, cwd):
+        del cwd  # remote microVM has no host working-directory share
+        prompt_b64 = base64.b64encode((stdin or "").encode("utf-8")).decode("ascii")
+        prompt_chunks = [prompt_b64[i:i + _SANDYD_PROMPT_CHUNK]
+                         for i in range(0, len(prompt_b64), _SANDYD_PROMPT_CHUNK)] or [""]
+        nonce = secrets.token_hex(16)
+        guest_env = [[f"OWS_P_{i}", chunk] for i, chunk in enumerate(prompt_chunks)]
+        if isinstance(env, dict):
+            parent_role = env.get("ORG_PARENT_ROLE")
+            if isinstance(parent_role, str) and parent_role:
+                guest_env.append(["ORG_PARENT_ROLE", parent_role])
+            tp = env.get("TRACEPARENT")
+            if isinstance(tp, str) and TRACEPARENT_RE.fullmatch(tp.strip()):
+                guest_env.append(["TRACEPARENT", tp.strip().lower()])
+            ts = env.get("TRACESTATE")
+            if isinstance(ts, str) and ts and not any(ord(c) < 32 for c in ts) and len(ts) <= 512:
+                guest_env.append(["TRACESTATE", ts])
+        emit_parts = " ".join(f'printf "%s" "$OWS_P_{i}";' for i in range(len(prompt_chunks)))
+        wrapper = (
+            f"{{ {emit_parts} }} | base64 -d | \"$@\" >/tmp/.ows_out 2>/tmp/.ows_err; "
+            "rc=$?; "
+            f"printf '\\nOWS_OUT_BEGIN_{nonce}\\n'; base64 /tmp/.ows_out | tr -d '\\n'; "
+            f"printf '\\nOWS_OUT_END_{nonce}\\nOWS_ERR_BEGIN_{nonce}\\n'; "
+            "base64 /tmp/.ows_err | tr -d '\\n'; "
+            f"printf '\\nOWS_ERR_END_{nonce}\\n'; exit \"$rc\""
+        )
+        manifest_obj = {
+            "flake": self.flake,
+            "kind": self.kind,
+            "attr": self.attr,
+            "command": ["sh", "-c", wrapper, "_", *argv],
+            "env": guest_env,
+        }
+        manifest_bytes = json.dumps(manifest_obj, separators=(",", ":")).encode("utf-8")
+        if len(manifest_bytes) > _SANDYD_MAX_MANIFEST_BYTES:
+            raise PortError("invalid-input", "sandyd job manifest exceeds size limit")
+        submit_body = {
+            "manifest": base64.b64encode(manifest_bytes).decode("ascii"),
+            "manifest_encoding": "flake/v1",
+            "required_isolation_class": self.isolation,
+            "acp": False,
+        }
+        if self.profile:
+            submit_body["profile"] = self.profile
+        egress = _parse_egress_allow(self._allow)
+        if egress:
+            submit_body["egress"] = egress
+
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        status_code, submitted = self._request("POST", "/v1/jobs", submit_body,
+                                               timeout=min(30.0, max(1.0, deadline - time.monotonic())))
+        if status_code in (401, 403):
+            raise PortError("sandbox-unavailable", f"sandyd refused job submission (HTTP {status_code})")
+        if status_code != 202:
+            raise PortError("harness-error", f"sandyd job submit failed (HTTP {status_code})")
+        job_id = submitted.get("job_id")
+        if not isinstance(job_id, str) or not _SANDYD_TOKEN_RE.fullmatch(job_id):
+            raise PortError("harness-error", "sandyd returned invalid job_id")
+
+        final_doc = None
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    self._cancel_best_effort(job_id)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                st_code, doc = self._request("GET", f"/v1/jobs/{job_id}", None,
+                                             timeout=min(30.0, max(0.5, deadline - now)))
+                if st_code in (401, 403):
+                    raise PortError("sandbox-unavailable", f"sandyd status refused (HTTP {st_code})")
+                if st_code != 200:
+                    raise PortError("harness-error", f"sandyd status failed (HTTP {st_code})")
+                state = doc.get("state")
+                if state in ("succeeded", "failed", "cancelled"):
+                    final_doc = doc
+                    break
+                if state not in ("pending", "running"):
+                    raise PortError("harness-error", f"sandyd returned unknown job state {state!r}")
+                sleep_for = min(self.poll_interval, max(0.0, deadline - time.monotonic()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+        except subprocess.TimeoutExpired:
+            raise
+        except BaseException:
+            self._cancel_best_effort(job_id)
+            raise
+
+        raw_text = self._drain_output(job_id, max(deadline, time.monotonic() + 15.0))
+        if not raw_text and isinstance(final_doc.get("console_tail"), str):
+            raw_text = final_doc["console_tail"]
+        clean_text = raw_text.replace("\r", "")
+        out_block = _extract_framed_block(clean_text, f"OWS_OUT_BEGIN_{nonce}", f"OWS_OUT_END_{nonce}")
+        err_block = _extract_framed_block(clean_text, f"OWS_ERR_BEGIN_{nonce}", f"OWS_ERR_END_{nonce}")
+
+        raw_exit = final_doc.get("exit_code")
+        state = final_doc.get("state")
+        if isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
+            exit_code = raw_exit
+        else:
+            exit_code = 0 if state == "succeeded" else 1
+        if state != "succeeded" and exit_code == 0:
+            exit_code = 1
+
+        if out_block is not None or err_block is not None:
+            return exit_code, out_block or "", err_block or ""
+        if exit_code == 0:
+            return 0, clean_text, ""
+        return exit_code, "", clean_text
+
+
+def build_sandyd_runner(env, requester=None):
+    """Build a fail-closed remote sandyd pinned-mTLS runner from ORG_SANDYD_* + ORG_SANDBOX_TEMPLATE."""
+    raw_url = (env.get("ORG_SANDYD_URL") or "").strip()
+    if not raw_url or any(ch.isspace() or ord(ch) < 32 for ch in raw_url):
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_URL must be an https:// URL")
+    parsed = urllib.parse.urlparse(raw_url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_URL must be a bare https://host[:port] URL")
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_URL has an invalid port") from None
+    pin = (env.get("ORG_SANDYD_PIN_SHA256") or "").strip()
+    if not _SANDYD_PIN_RE.fullmatch(pin):
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_PIN_SHA256 must be 64 lowercase hex digits")
+    cert_path = (env.get("ORG_SANDYD_CLIENT_CERT") or "").strip()
+    key_path = (env.get("ORG_SANDYD_CLIENT_KEY") or "").strip()
+    _check_regular_file(cert_path, "ORG_SANDYD_CLIENT_CERT")
+    _check_regular_file(key_path, "ORG_SANDYD_CLIENT_KEY", require_0600=True)
+
+    flake = (env.get("ORG_SANDBOX_TEMPLATE") or env.get("ORG_SANDYD_FLAKE") or "").strip()
+    if not flake or not _SANDYD_FLAKE_RE.fullmatch(flake) or ".." in flake:
+        raise PortError("sandbox-unavailable", "ORG_SANDBOX_TEMPLATE (or ORG_SANDYD_FLAKE) must be a safe flake ref")
+    kind = (env.get("ORG_SANDYD_KIND") or "").strip() or None
+    attr = (env.get("ORG_SANDYD_ATTR") or "").strip() or None
+    if flake.startswith("profile:") and (kind is not None or attr is not None):
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_KIND/ATTR cannot be set with profile:* flake refs")
+    if kind is not None and kind not in _SANDYD_KINDS:
+        raise PortError("sandbox-unavailable", f"ORG_SANDYD_KIND must be one of {', '.join(_SANDYD_KINDS)}")
+    if attr is not None and not _SANDYD_TOKEN_RE.fullmatch(attr):
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_ATTR must be a safe identifier")
+    profile = (env.get("ORG_SANDYD_PROFILE") or "").strip() or None
+    if profile is not None and not _SANDYD_PROFILE_RE.fullmatch(profile):
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_PROFILE must be a safe profile identifier")
+    isolation = (env.get("ORG_SANDYD_ISOLATION") or "untrusted").strip().lower()
+    if isolation not in _SANDYD_ISOLATION:
+        raise PortError("sandbox-unavailable", f"ORG_SANDYD_ISOLATION must be one of {', '.join(_SANDYD_ISOLATION)}")
+    poll_raw = (env.get("ORG_SANDYD_POLL_INTERVAL") or "1.0").strip()
+    try:
+        poll_interval = float(poll_raw)
+    except ValueError:
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_POLL_INTERVAL must be a number") from None
+    if not (math.isfinite(poll_interval) and poll_interval > 0):
+        raise PortError("sandbox-unavailable", "ORG_SANDYD_POLL_INTERVAL must be positive")
+    poll_interval = min(10.0, max(0.05, poll_interval))
+
+    return SandydRunner(
+        host=parsed.hostname,
+        port=port,
+        pin_hex=pin,
+        cert_path=cert_path,
+        key_path=key_path,
+        flake=flake,
+        kind=kind,
+        attr=attr,
+        profile=profile,
+        isolation=isolation,
+        poll_interval=poll_interval,
+        requester=requester,
+    )
+
+
 def _extract_verdict(result_text):
     lines = [ln for ln in result_text.splitlines() if ln.strip()]
     m = VERDICT_LINE.match(lines[-1]) if lines else None
@@ -332,6 +695,8 @@ class ClaudeCodeAdapter(_Adapter):
 
     def set_sandbox_allow(self, allow):
         self._sandbox_allow = tuple(allow or ())
+        if hasattr(self.runner, "set_allow"):
+            self.runner.set_allow(self._sandbox_allow)
 
     def call(self, op, inp):
         self._accept(op, inp)
@@ -890,10 +1255,10 @@ def run_agent(adapter, store, *, role, brief, task, isolated, trust="trusted", t
               "ok": code is None, "seconds": seconds, "usd": out["cost"]["usd"] if spent else (None if invoked else 0),
               "usd_known": bool(spent or not invoked)}
     if network:
-        record.update({"network": network, "instance_id": instance_id, "enforced": bool(sandbox == "sandy")})
+        record.update({"network": network, "instance_id": instance_id, "enforced": bool(sandbox in ("sandy", "sandyd"))})
     if sandbox:
         record["sandbox"] = sandbox
-        if not network and sandbox == "sandy":
+        if not network and sandbox in ("sandy", "sandyd"):
             record["enforced"] = True
     if release_error:
         record["release_error"] = release_error
@@ -1144,6 +1509,9 @@ def _test_flag(env):
 def _make_adapter(env):
     name = env.get("ORG_HARNESS", "claude-code")
     if name == "claude-code":
+        sandbox_kind = (env.get("ORG_SANDBOX") or "none").strip().lower()
+        if sandbox_kind == "sandyd":
+            return ClaudeCodeAdapter(runner=build_sandyd_runner(env), environ=env)
         return ClaudeCodeAdapter(environ=env, sandbox_wrapper=build_sandbox_wrapper(env))
     if name == "openai-compat":
         def _rate(var):

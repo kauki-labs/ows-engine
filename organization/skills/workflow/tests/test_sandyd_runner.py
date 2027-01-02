@@ -104,7 +104,9 @@ def test_build_sandyd_runner_fails_closed_on_invalid_config(tmp_path, overrides)
 
 def test_build_sandyd_runner_rejects_loose_or_symlink_key_and_cert(tmp_path):
     """Adversarial: client key must be 0600 regular file; symlinks for cert or key are refused."""
-    cert, key = _make_keypair_files(tmp_path, key_mode=0o644)
+    loose_dir = tmp_path / "loose"
+    loose_dir.mkdir()
+    cert, key = _make_keypair_files(loose_dir, key_mode=0o644)
     env = _valid_env(tmp_path, ORG_SANDYD_CLIENT_CERT=cert, ORG_SANDYD_CLIENT_KEY=key)
     with pytest.raises(PortError) as exc:
         ar.build_sandyd_runner(env)
@@ -184,7 +186,6 @@ def test_sandyd_runner_end_to_end_with_claude_adapter_and_run_agent(tmp_path):
     )
     runner = ar.build_sandyd_runner(env, requester=fake_request)
     adapter = ar.ClaudeCodeAdapter(runner=runner, environ=env, platform="linux")
-    adapter.set_sandbox_allow(("api.example.com:443", "docs.example.com"))
 
     store = ar.SessionStore()
     outcome = ar.run_agent(
@@ -198,6 +199,9 @@ def test_sandyd_runner_end_to_end_with_claude_adapter_and_run_agent(tmp_path):
         tools=("Read", "Edit", "Bash"),
         rubric=True,
         sandbox="sandyd",
+        network="egress.code",
+        instances=ar.ScriptedInstances(),
+        network_policies={"egress.code": {"mode": "allow-list", "allow": ["api.example.com:443", "docs.example.com"]}},
     )
 
     assert outcome["event"]["type"] == "org.rubric-verdict"
@@ -262,7 +266,7 @@ def test_sandyd_runner_cancels_remote_job_on_timeout(tmp_path):
             "trust": "untrusted",
             "context": [],
             "task": {"run": "r1", "task": "t1"},
-            "timeout_seconds": 0.15,
+            "timeout_seconds": 1,
         })
     assert exc.value.code == "timeout"
     assert cancelled == ["/v1/jobs/job-timeout-1/cancel"]

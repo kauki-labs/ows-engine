@@ -33,7 +33,7 @@ Each entry under `roles.<workflow>.<role>` supports:
 - `tools`, `workdir`, `model`
 - `harness`: `claude-code`, `openai-compat`, or `scripted` (with `ORG_TEST_HARNESS=1`)
 - `base_url`: `http(s)` base URL for `openai-compat`
-- `sandbox`: `none` or `sandy`, plus `sandbox_template`
+- `sandbox`: `none`, `sandy`, or `sandyd` (remote pinned-mTLS `sandyd` microVM broker), plus `sandbox_template` and `sandbox_profile` (for `sandyd`, configured via `ORG_SANDYD_URL`, `ORG_SANDYD_PIN_SHA256`, `ORG_SANDYD_CLIENT_CERT`, `ORG_SANDYD_CLIENT_KEY`, and optional `ORG_SANDYD_PROFILE` / `ORG_SANDYD_ISOLATION`)
 - `input_usd_per_1m`, `output_usd_per_1m`: finite non-negative token pricing for `openai-compat`
 
 ### OTLP telemetry and push-ingest
