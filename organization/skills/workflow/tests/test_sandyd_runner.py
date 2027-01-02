@@ -354,6 +354,41 @@ def test_sandyd_runner_nonzero_exit_returns_framed_stderr(tmp_path):
     assert "fatal: repo not found" in str(exc.value)
 
 
+def test_sandyd_runner_preserves_console_text_when_stderr_frame_is_corrupted(tmp_path):
+    """Adversarial: if stderr base64 frame is corrupted on non-zero exit, raw console diagnostics are preserved."""
+    raw_out = {}
+
+    def fake_request(method, path, body=None, timeout=30.0):
+        if method == "POST" and path == "/v1/jobs":
+            manifest = json.loads(base64.b64decode(body["manifest"]).decode("utf-8"))
+            nonce = _extract_nonce(manifest["command"])
+            corrupted = (
+                f"OWS_OUT_BEGIN_{nonce}\n{base64.b64encode(b'partial').decode()}\nOWS_OUT_END_{nonce}\n"
+                f"OWS_ERR_BEGIN_{nonce}\n!!!KERNEL PANIC NOT BASE64!!!\nOWS_ERR_END_{nonce}\n"
+            ).encode("utf-8")
+            raw_out["bytes"] = corrupted
+            return 202, {"job_id": "job-corrupt-1", "state": "pending"}
+        if method == "GET" and path == "/v1/jobs/job-corrupt-1":
+            return 200, {"job_id": "job-corrupt-1", "state": "failed", "exit_code": 1}
+        if method == "GET" and path.startswith("/v1/jobs/job-corrupt-1/output"):
+            return 200, {
+                "data": base64.b64encode(raw_out["bytes"]).decode("ascii"),
+                "offset": 0,
+                "next_offset": len(raw_out["bytes"]),
+                "dropped": 0,
+                "done": True,
+                "state": "failed",
+            }
+        raise AssertionError(f"unexpected: {method} {path}")
+
+    env = _valid_env(tmp_path)
+    runner = ar.build_sandyd_runner(env, requester=fake_request)
+    rc, stdout, stderr = runner(["claude", "-p"], "hi", 10, {}, "/tmp")
+    assert rc == 1
+    assert stdout == "partial"
+    assert "KERNEL PANIC" in stderr
+
+
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl binary required for live TLS pin test")
 def test_sandyd_pinned_mtls_transport_verifies_pin_before_http(tmp_path):
     """Real loopback TLS + mTLS test: matching SHA-256 pin succeeds; wrong pin aborts before HTTP."""

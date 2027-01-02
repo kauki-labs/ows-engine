@@ -517,9 +517,13 @@ class SandydRunner:
             if isinstance(ts, str) and ts and not any(ord(c) < 32 for c in ts) and len(ts) <= 512:
                 guest_env.append(["TRACESTATE", ts])
         emit_parts = " ".join(f'printf "%s" "$OWS_P_{i}";' for i in range(len(prompt_chunks)))
+        unset_vars = " ".join(f"OWS_P_{i}" for i in range(len(prompt_chunks)))
+        # Nonce frames stdout/stderr cleanly inside noisy console output (not a guest trust boundary: the guest
+        # already controls its own stdout). Prompt chunks are decoded to a temp file and unset from child env.
         wrapper = (
-            f"{{ {emit_parts} }} | base64 -d | \"$@\" >/tmp/.ows_out 2>/tmp/.ows_err; "
-            "rc=$?; "
+            f"{{ {emit_parts} }} | base64 -d >/tmp/.ows_in && unset {unset_vars} && "
+            "\"$@\" </tmp/.ows_in >/tmp/.ows_out 2>/tmp/.ows_err; "
+            "rc=$?; rm -f /tmp/.ows_in; "
             f"printf '\\nOWS_OUT_BEGIN_{nonce}\\n'; base64 /tmp/.ows_out | tr -d '\\n'; "
             f"printf '\\nOWS_OUT_END_{nonce}\\nOWS_ERR_BEGIN_{nonce}\\n'; "
             "base64 /tmp/.ows_err | tr -d '\\n'; "
@@ -602,8 +606,12 @@ class SandydRunner:
         if state != "succeeded" and exit_code == 0:
             exit_code = 1
 
-        if out_block is not None or err_block is not None:
-            return exit_code, out_block or "", err_block or ""
+        if out_block is not None and err_block is not None:
+            return exit_code, out_block, err_block
+        if out_block is not None:
+            return exit_code, out_block, "" if exit_code == 0 else clean_text
+        if err_block is not None:
+            return exit_code, "", err_block or clean_text
         if exit_code == 0:
             return 0, clean_text, ""
         return exit_code, "", clean_text
