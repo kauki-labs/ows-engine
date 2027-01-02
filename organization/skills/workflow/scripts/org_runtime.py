@@ -1587,6 +1587,10 @@ class OrgProcessHost(it.ProcessHost):
         tp = self._current_traceparent()
         if tp:
             env["TRACEPARENT"] = tp
+        limit = getattr(req, "limit", None)
+        if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+            step_timeout = max(1, int(limit) - 5) if limit > 10 else max(1, int(limit))
+            env["ORG_STEP_TIMEOUT"] = str(step_timeout)
         if item is not None:
             env["ORG_ITEM"] = str(item)
         return env

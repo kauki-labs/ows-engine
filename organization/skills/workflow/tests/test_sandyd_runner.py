@@ -389,6 +389,75 @@ def test_sandyd_runner_preserves_console_text_when_stderr_frame_is_corrupted(tmp
     assert "KERNEL PANIC" in stderr
 
 
+def test_sandyd_runner_cancels_on_poll_request_timeout_and_stages_policy(tmp_path):
+    """Regression: poll socket TimeoutExpired cancels remote job; AGENTS_POLICY_GLOBAL is staged to guest."""
+    cancelled = []
+    seen_manifests = []
+
+    policy_file = tmp_path / "policy.json"
+    policy_file.write_text('{"vcs.default-branch":"main"}\n', encoding="utf-8")
+    os.chmod(policy_file, 0o444)
+
+    def fake_request(method, path, body=None, timeout=30.0):
+        if method == "POST" and path == "/v1/jobs":
+            seen_manifests.append(json.loads(base64.b64decode(body["manifest"]).decode("utf-8")))
+            return 202, {"job_id": "job-poll-to-1", "state": "pending"}
+        if method == "GET" and path == "/v1/jobs/job-poll-to-1":
+            raise subprocess.TimeoutExpired(["sandyd", path], timeout)
+        if method == "POST" and path == "/v1/jobs/job-poll-to-1/cancel":
+            cancelled.append(path)
+            return 200, {"job_id": "job-poll-to-1", "state": "cancelled"}
+        raise AssertionError(f"unexpected: {method} {path}")
+
+    env = _valid_env(tmp_path)
+    runner = ar.build_sandyd_runner(env, requester=fake_request)
+    with pytest.raises(subprocess.TimeoutExpired):
+        runner(["claude", "-p"], "hi", 30, {"AGENTS_POLICY_GLOBAL": str(policy_file)}, "/tmp")
+    assert cancelled == ["/v1/jobs/job-poll-to-1/cancel"]
+    env_map = dict(seen_manifests[0]["env"])
+    assert base64.b64decode(env_map["OWS_POLICY_B64"]).decode("utf-8") == '{"vcs.default-branch":"main"}\n'
+    assert "AGENTS_POLICY_GLOBAL=/tmp/.ows_policy" in seen_manifests[0]["command"][2]
+
+
+def test_sandyd_rejects_explicit_workdir_and_enforced_follows_adapter(tmp_path):
+    """Regression: explicit host --workdir fails closed under SandydRunner; openai-compat never claims enforced=True."""
+    env = _valid_env(tmp_path)
+    runner = ar.build_sandyd_runner(env, requester=lambda *a, **k: (500, {}))
+    adapter = ar.ClaudeCodeAdapter(runner=runner, environ=env, platform="linux")
+    with pytest.raises(PortError) as exc:
+        adapter.call("run", {
+            "role": "worker",
+            "brief": "Do work.",
+            "tools": [],
+            "isolated": True,
+            "trust": "untrusted",
+            "context": [],
+            "task": {"run": "r1", "task": "t1"},
+            "workdir": str(tmp_path),
+        })
+    assert exc.value.code == "sandbox-unavailable"
+    assert "workdir" in str(exc.value).lower()
+
+    # Non-sandboxing adapter must record enforced=False even if sandbox='sandyd' was set in env
+    store = ar.SessionStore()
+    scripted = ar.ScriptedAdapter(platform="linux")
+    ar.run_agent(
+        scripted,
+        store,
+        role="worker",
+        brief="Direct call.",
+        task={"run": "r2", "task": "t2"},
+        isolated=True,
+        trust="trusted",
+        sandbox="sandyd",
+        network="egress.code",
+        instances=ar.ScriptedInstances(),
+        network_policies={"egress.code": {"mode": "allow-list", "allow": ["api.example.com:443"]}},
+    )
+    calls = store.calls("r2")
+    assert calls[0]["enforced"] is False
+
+
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl binary required for live TLS pin test")
 def test_sandyd_pinned_mtls_transport_verifies_pin_before_http(tmp_path):
     """Real loopback TLS + mTLS test: matching SHA-256 pin succeeds; wrong pin aborts before HTTP."""

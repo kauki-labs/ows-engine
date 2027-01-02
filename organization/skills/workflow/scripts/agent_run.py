@@ -506,10 +506,26 @@ class SandydRunner:
                          for i in range(0, len(prompt_b64), _SANDYD_PROMPT_CHUNK)] or [""]
         nonce = secrets.token_hex(16)
         guest_env = [[f"OWS_P_{i}", chunk] for i, chunk in enumerate(prompt_chunks)]
+        unset_vars_list = [f"OWS_P_{i}" for i in range(len(prompt_chunks))]
+        policy_setup = ""
         if isinstance(env, dict):
             parent_role = env.get("ORG_PARENT_ROLE")
             if isinstance(parent_role, str) and parent_role:
                 guest_env.append(["ORG_PARENT_ROLE", parent_role])
+            policy_path = env.get(POLICY_ENV)
+            if isinstance(policy_path, str) and policy_path:
+                try:
+                    raw_policy = Path(policy_path).read_bytes()
+                except OSError as e:
+                    raise PortError("policy-refused", f"cannot read {POLICY_ENV}: {e.strerror or type(e).__name__}") from None
+                if len(raw_policy) > 65536:
+                    raise PortError("policy-refused", f"{POLICY_ENV} exceeds remote staging cap")
+                guest_env.append(["OWS_POLICY_B64", base64.b64encode(raw_policy).decode("ascii")])
+                unset_vars_list.append("OWS_POLICY_B64")
+                policy_setup = (
+                    'printf "%s" "$OWS_POLICY_B64" | base64 -d >/tmp/.ows_policy && '
+                    "chmod 0444 /tmp/.ows_policy && export AGENTS_POLICY_GLOBAL=/tmp/.ows_policy && "
+                )
             tp = env.get("TRACEPARENT")
             if isinstance(tp, str) and TRACEPARENT_RE.fullmatch(tp.strip()):
                 guest_env.append(["TRACEPARENT", tp.strip().lower()])
@@ -517,13 +533,13 @@ class SandydRunner:
             if isinstance(ts, str) and ts and not any(ord(c) < 32 for c in ts) and len(ts) <= 512:
                 guest_env.append(["TRACESTATE", ts])
         emit_parts = " ".join(f'printf "%s" "$OWS_P_{i}";' for i in range(len(prompt_chunks)))
-        unset_vars = " ".join(f"OWS_P_{i}" for i in range(len(prompt_chunks)))
+        unset_vars = " ".join(unset_vars_list)
         # Nonce frames stdout/stderr cleanly inside noisy console output (not a guest trust boundary: the guest
-        # already controls its own stdout). Prompt chunks are decoded to a temp file and unset from child env.
+        # already controls its own stdout). Prompt and policy are decoded to temp files and unset from child env.
         wrapper = (
-            f"{{ {emit_parts} }} | base64 -d >/tmp/.ows_in && unset {unset_vars} && "
+            f"{{ {emit_parts} }} | base64 -d >/tmp/.ows_in && {policy_setup}unset {unset_vars} && "
             "\"$@\" </tmp/.ows_in >/tmp/.ows_out 2>/tmp/.ows_err; "
-            "rc=$?; rm -f /tmp/.ows_in; "
+            "rc=$?; rm -f /tmp/.ows_in /tmp/.ows_policy; "
             f"printf '\\nOWS_OUT_BEGIN_{nonce}\\n'; base64 /tmp/.ows_out | tr -d '\\n'; "
             f"printf '\\nOWS_OUT_END_{nonce}\\nOWS_ERR_BEGIN_{nonce}\\n'; "
             "base64 /tmp/.ows_err | tr -d '\\n'; "
@@ -567,7 +583,6 @@ class SandydRunner:
             while True:
                 now = time.monotonic()
                 if now >= deadline:
-                    self._cancel_best_effort(job_id)
                     raise subprocess.TimeoutExpired(argv, timeout)
                 st_code, doc = self._request("GET", f"/v1/jobs/{job_id}", None,
                                              timeout=min(30.0, max(0.5, deadline - now)))
@@ -584,8 +599,6 @@ class SandydRunner:
                 sleep_for = min(self.poll_interval, max(0.0, deadline - time.monotonic()))
                 if sleep_for > 0:
                     time.sleep(sleep_for)
-        except subprocess.TimeoutExpired:
-            raise
         except BaseException:
             self._cancel_best_effort(job_id)
             raise
@@ -701,6 +714,10 @@ class ClaudeCodeAdapter(_Adapter):
         self.sandbox_wrapper = sandbox_wrapper
         self._sandbox_allow = ()
 
+    @property
+    def enforced_sandbox(self):
+        return self.sandbox_wrapper is not None or isinstance(self.runner, SandydRunner)
+
     def set_sandbox_allow(self, allow):
         self._sandbox_allow = tuple(allow or ())
         if hasattr(self.runner, "set_allow"):
@@ -708,6 +725,8 @@ class ClaudeCodeAdapter(_Adapter):
 
     def call(self, op, inp):
         self._accept(op, inp)
+        if inp.get("workdir") is not None and isinstance(self.runner, SandydRunner):
+            raise PortError("sandbox-unavailable", "sandyd remote sandbox does not support host --workdir")
         argv = [self.claude_bin, "-p", "--output-format", "json", "--no-session-persistence", *ISOLATION_FLAGS]
         if inp.get("model"):
             argv += ["--model", inp["model"]]
@@ -1262,11 +1281,12 @@ def run_agent(adapter, store, *, role, brief, task, isolated, trust="trusted", t
     record = {"run": run, "task": task["task"], "role": role, "model": model, "isolated": bool(isolated),
               "ok": code is None, "seconds": seconds, "usd": out["cost"]["usd"] if spent else (None if invoked else 0),
               "usd_known": bool(spent or not invoked)}
+    enforced = bool(getattr(adapter, "enforced_sandbox", False))
     if network:
-        record.update({"network": network, "instance_id": instance_id, "enforced": bool(sandbox in ("sandy", "sandyd"))})
+        record.update({"network": network, "instance_id": instance_id, "enforced": enforced})
     if sandbox:
         record["sandbox"] = sandbox
-        if not network and sandbox in ("sandy", "sandyd"):
+        if not network and enforced:
             record["enforced"] = True
     if release_error:
         record["release_error"] = release_error
@@ -1641,10 +1661,13 @@ def _run(role, brief_path, isolated, input_path, network, tools, workdir, env, m
             raise PortError("invalid-input", "a rubric brief needs the item index (input file or ORG_ITEM)")
         task["item"] = int(item)
     sandbox_kind = (env.get("ORG_SANDBOX") or "none").strip().lower()
+    step_timeout_raw = (env.get("ORG_STEP_TIMEOUT") or "").strip()
+    step_timeout = int(step_timeout_raw) if step_timeout_raw.isascii() and step_timeout_raw.isdigit() and int(step_timeout_raw) > 0 else None
     adapter = _make_adapter(env)
     return run_agent(
         adapter, SessionStore(session), role=role, brief=brief, task=task, isolated=isolated, trust=trust,
         tools=tools, workdir=workdir, org_root=root, model=model, output_schema=output_schema,
+        timeout_seconds=step_timeout,
         sandbox=sandbox_kind if sandbox_kind not in ("", "none") else None,
         manifest=_load_manifest(root), parent_role=env.get("ORG_PARENT_ROLE"), rubric=rubric,
         task_input=task_input, reasons=reasons, network=network,
