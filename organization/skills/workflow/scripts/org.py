@@ -179,6 +179,7 @@ class _Inbox(ort.InboxFeed):
         self.clear_waiting()
         self._ledger, self._run = ledger_path, None
         self._skip.clear()  # a new run may be the one a left decision names
+        self.clear_waiting()  # remove any stale waiting marker left for this ledger after a crash
 
     def _mark_waiting(self):
         if self.mode != "decision" or not self.waiting_dir or not self._ledger or self._waiting_file:
@@ -187,12 +188,13 @@ class _Inbox(ort.InboxFeed):
         if not run_id:
             return
         ledger_name = os.path.basename(self._ledger)
+        tmp = None
         try:
             os.makedirs(self.waiting_dir, mode=0o700, exist_ok=True)
             target = os.path.join(self.waiting_dir, f"{ledger_name}.json")
-            tmp = os.path.join(self.waiting_dir, f".{ledger_name}.tmp.{os.getpid()}")
+            tmp = os.path.join(self.waiting_dir, f".{ledger_name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             body = json.dumps({"run": run_id, "ledger": ledger_name, "since": time.time()}, sort_keys=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(body)
                 f.flush()
@@ -200,15 +202,26 @@ class _Inbox(ort.InboxFeed):
             os.replace(tmp, target)
             self._waiting_file = target
         except OSError:
-            pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def clear_waiting(self):
+        targets = []
         if self._waiting_file:
+            targets.append(self._waiting_file)
+            self._waiting_file = None
+        if self.waiting_dir and self._ledger:
+            cand = os.path.join(self.waiting_dir, f"{os.path.basename(self._ledger)}.json")
+            if cand not in targets:
+                targets.append(cand)
+        for path in targets:
             try:
-                os.unlink(self._waiting_file)
+                os.unlink(path)
             except OSError:
                 pass
-            self._waiting_file = None
 
     def _run_id(self):
         if self._run is None and self._ledger and os.path.exists(self._ledger):
@@ -788,6 +801,8 @@ def _decide(args):
     ssl_ctx = None
     if args.url:
         parsed = urllib.parse.urlsplit(args.url)
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise Refused("--url must not contain credentials, query string, or fragment")
         if parsed.scheme == "https" and parsed.hostname:
             pass
         elif parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1"):
@@ -805,8 +820,10 @@ def _decide(args):
                 raise Refused(f"--ca: cannot load CA bundle: {e}") from None
         elif parsed.scheme == "https":
             ssl_ctx = ssl.create_default_context()
-        base = args.url.rstrip("/")
-        target_url = base if base.endswith("/v1/decisions") else f"{base}/v1/decisions"
+        path = parsed.path.rstrip("/")
+        if not path.endswith("/v1/decisions"):
+            path = f"{path}/v1/decisions"
+        target_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
     elif args.inbox and not os.path.isdir(args.inbox):
         raise Refused(f"{args.inbox}: the inbox is not a directory")
 

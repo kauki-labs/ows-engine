@@ -147,6 +147,8 @@ def test_decide_posts_signed_decision_over_https_to_http_ingress(tmp_path, monke
         ["--extra", '["a"]'],
         ["--extra", '{"run":"override"}'],
         ["--url", "http://example.com/v1/decisions"],
+        ["--url", "https://example.com/api?token=leak"],
+        ["--url", "https://user:pass@example.com"],
     ],
 )
 def test_decide_fails_closed_on_invalid_arguments(tmp_path, extra_args):
@@ -247,4 +249,10 @@ def test_inbox_waiting_marker_lifecycle(tmp_path):
     assert doc["ledger"] == "pair1.ledger"
 
     feed.clear_waiting()
+    assert not marker.exists()
+
+    # Regression: a fresh _Inbox instance (after crash/restart) clears a stale waiting marker on bind()
+    marker.write_text(json.dumps({"run": "run-wait-1", "ledger": "pair1.ledger", "since": 1.0}), encoding="utf-8")
+    restarted = org._Inbox(str(inbox), "decision", ring, key, waiting_dir=str(waiting_dir))
+    restarted.bind(str(ledger_path))
     assert not marker.exists()
