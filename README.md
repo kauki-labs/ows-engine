@@ -6,7 +6,7 @@ Standalone Open Workflow Specification (OWS 1.1.0) governed execution engine, di
 
 | Output | Purpose |
 |---|---|
-| `packages.<system>.ows-engine` (`default`, `org-core`) | Exposes `ows-engine`, `org`, and `org-memory` CLIs plus `share/org-core/` |
+| `packages.<system>.ows-engine` (`default`, `org-core`) | Exposes `ows-engine`, `org`, `org-memory`, and `ows-watchdog` CLIs plus `share/org-core/` |
 | `packages.x86_64-linux.ows-engine-image` | Non-root (`uid 65532`), read-only-rootfs Nix layered OCI image (`ghcr.io/kauki-labs/ows-engine`) |
 | `lib.<system>.mkOrgRoot` | Pure Nix pack assembler producing deterministic `org-root` derivations and `org.lock.json` |
 | `checks.<system>.ows-engine-tests` | Full `pytest` + `pytest-cov` suite (interpreter, runtime, dispatcher, watchdog, purity, vendored OWS parity) |
@@ -54,3 +54,5 @@ Pass `--http-listen HOST:PORT` (or `ORG_HTTP_LISTEN`) to `ows-engine serve`, wit
 - `GET /v1/status`: authenticated dispatcher & ledger status JSON.
 - `POST /v1/events`: authenticated event enqueue (strict JSON, 256 KiB cap, rejects `org.owner-`/`org.task-` prefixes, atomic write to `--inbox`, immediate poll wakeup).
 - `POST /v1/decisions`: authenticated signed decision enqueue (`org.owner-`/`org.task-` with `data.run`, verified by the inbox key ring).
+- `ows-engine decide --run <RUN> --task <TASK> --decision <VALUE> --key <SSH_KEY> [--url https://... | --inbox <DIR>]`: signs a decision event with `ssh-keygen -Y sign` (namespace `org-event`, compatible with hardware security keys) and prints, enqueues, or POSTs it.
+- `ows-watchdog --state <STATE>`: alerts immediately on `escalation`, `human-gate` (active decision waits), `stale-run`, `refused-run`, and `version-incompatibility` via `STATE/notify.json`.

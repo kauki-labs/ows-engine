@@ -52,7 +52,11 @@
           #!${pkgs.runtimeShell}
           exec ${pyYaml}/bin/python3 "${placeholder "out"}/share/org-core/skills/workflow/bin/org-memory" "$@"
           EOF
-          chmod 0755 $out/bin/org $out/bin/ows-engine $out/bin/org-memory
+          cat > $out/bin/ows-watchdog <<'EOF'
+          #!${pkgs.runtimeShell}
+          exec ${pyYaml}/bin/python3 "${placeholder "out"}/share/org-core/skills/workflow/scripts/watchdog.py" "$@"
+          EOF
+          chmod 0755 $out/bin/org $out/bin/ows-engine $out/bin/org-memory $out/bin/ows-watchdog
         '';
 
         mkOrgRoot = import ./nix/mk-org-root.nix {
@@ -76,6 +80,7 @@
             mkdir -p tmp var/lib/ows-engine usr/bin bin etc/ssl/certs
             chmod 1777 tmp
             ln -sf ${pkgs.coreutils}/bin/env usr/bin/env
+            ln -sf ${pkgs.openssh}/bin/ssh-keygen usr/bin/ssh-keygen
             ln -sf ${pkgs.bashInteractive}/bin/bash bin/sh
             ln -sf ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt etc/ssl/certs/ca-bundle.crt
           '';
@@ -152,6 +157,7 @@
                 ows-engine --help > /dev/null
                 org --help > /dev/null
                 org-memory --help > /dev/null
+                ows-watchdog --help > /dev/null
                 touch $out
               '';
         }
@@ -176,9 +182,9 @@
                             with tarfile.open(fileobj=f, mode="r:*") as layer:
                                 for lm in layer.getmembers():
                                     entries.add(lm.name.lstrip("./"))
-                for req in ("usr/bin/env", "bin/sh", "etc/ssl/certs/ca-bundle.crt"):
+                for req in ("usr/bin/env", "usr/bin/ssh-keygen", "bin/sh", "etc/ssl/certs/ca-bundle.crt"):
                     assert req in entries, f"missing {req} in OCI image layers"
-                print("ok: OCI image contains usr/bin/env, bin/sh, etc/ssl/certs/ca-bundle.crt")
+                print("ok: OCI image contains usr/bin/env, usr/bin/ssh-keygen, bin/sh, etc/ssl/certs/ca-bundle.crt")
                 PY
                 touch $out
               '';

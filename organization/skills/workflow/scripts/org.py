@@ -50,11 +50,18 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import signal
+import ssl
 import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -161,14 +168,60 @@ class _Inbox(ort.InboxFeed):
     In both modes a file that cannot be read, or a decision no key of the ring signed, is moved to `.rejected`.
     """
 
-    def __init__(self, path, mode, ring, key, poll_limit=100):
+    def __init__(self, path, mode, ring, key, poll_limit=100, waiting_dir=None):
         super().__init__(path, max_per_poll=poll_limit, max_total=NO_LIMIT)
         self.mode, self.ring, self.key = mode, ring, key
+        self.waiting_dir = waiting_dir
         self.items, self._ledger, self._run, self._skip = [], None, None, {}
+        self._waiting_file = None
 
     def bind(self, ledger_path):
+        self.clear_waiting()
         self._ledger, self._run = ledger_path, None
         self._skip.clear()  # a new run may be the one a left decision names
+        self.clear_waiting()  # remove any stale waiting marker left for this ledger after a crash
+
+    def _mark_waiting(self):
+        if self.mode != "decision" or not self.waiting_dir or not self._ledger or self._waiting_file:
+            return
+        run_id = self._run_id()
+        if not run_id:
+            return
+        ledger_name = os.path.basename(self._ledger)
+        tmp = None
+        try:
+            os.makedirs(self.waiting_dir, mode=0o700, exist_ok=True)
+            target = os.path.join(self.waiting_dir, f"{ledger_name}.json")
+            tmp = os.path.join(self.waiting_dir, f".{ledger_name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            body = json.dumps({"run": run_id, "ledger": ledger_name, "since": time.time()}, sort_keys=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            self._waiting_file = target
+        except OSError:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def clear_waiting(self):
+        targets = []
+        if self._waiting_file:
+            targets.append(self._waiting_file)
+            self._waiting_file = None
+        if self.waiting_dir and self._ledger:
+            cand = os.path.join(self.waiting_dir, f"{os.path.basename(self._ledger)}.json")
+            if cand not in targets:
+                targets.append(cand)
+        for path in targets:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     def _run_id(self):
         if self._run is None and self._ledger and os.path.exists(self._ledger):
@@ -249,6 +302,11 @@ class _Inbox(ort.InboxFeed):
             self._pending.append(path)
             self.items.append((path, event))
             out.append(event)
+        if self.mode == "decision":
+            if out:
+                self.clear_waiting()
+            else:
+                self._mark_waiting()
         return out
 
     @staticmethod
@@ -267,11 +325,17 @@ class _LiveRun:
 
     def run(self, name, input=None, **_):
         self.feed.bind(self.ledger_path)
-        return self.runtime.run(name, input=input, feed=self.feed)
+        try:
+            return self.runtime.run(name, input=input, feed=self.feed)
+        finally:
+            self.feed.clear_waiting()
 
     def resume(self):
         self.feed.bind(self.ledger_path)
-        return self.runtime.resume(feed=self.feed)
+        try:
+            return self.runtime.resume(feed=self.feed)
+        finally:
+            self.feed.clear_waiting()
 
 
 _SKEW_TOKENS = (
@@ -486,7 +550,7 @@ def _serve_locked(args, host, verifier, clock, sleep, root, state, inbox, engine
     if host is None:
         host = build_host(root, os.path.join(state, "sessions"), engine_dir=engine_dir)
     start = _Inbox(inbox, "start", ring, key)
-    decisions = _Inbox(inbox, "decision", ring, key)
+    decisions = _Inbox(inbox, "decision", ring, key, waiting_dir=os.path.join(state, "waiting"))
     decisions.closed = args.once  # with no timer left, nothing can wake a run that must not wait for the inbox
     try:
         tel = telemetry.TelemetrySink.from_env()
@@ -668,6 +732,153 @@ def _emit(args):
     return 0
 
 
+# ---------------------------------------------------------------- decide
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _sign_event_ssh(payload, key_path):
+    if not key_path or not os.path.isfile(key_path):
+        raise Refused(f"--key: '{key_path}' is not an existing file")
+    ssh_keygen = shutil.which("ssh-keygen")
+    if not ssh_keygen:
+        raise Refused("ssh-keygen is not on PATH")
+    with tempfile.TemporaryDirectory(prefix="org-sign-") as tmp:
+        msg_path = os.path.join(tmp, "payload.json")
+        with open(msg_path, "wb") as f:
+            f.write(payload)
+        try:
+            res = subprocess.run(
+                [ssh_keygen, "-Y", "sign", "-f", key_path, "-n", ort.NS_EVENT, msg_path],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"ssh-keygen sign failed: {e}") from None
+        if res.returncode != 0:
+            err = (res.stderr or "").strip() or f"exit {res.returncode}"
+            raise Refused(f"ssh-keygen sign failed: {err}")
+        sig_path = msg_path + ".sig"
+        try:
+            return open(sig_path, encoding="utf-8").read()
+        except OSError as e:
+            raise Refused(f"cannot read generated signature: {e.strerror or e}") from None
+
+
+def _decide(args):
+    etype = args.type
+    if not etype or not etype.startswith(dp.RESERVED_PREFIXES):
+        raise Refused(f"--type must start with one of {', '.join(dp.RESERVED_PREFIXES)}")
+    if not args.run or not args.run.strip():
+        raise Refused("--run must not be empty")
+    if not args.task or not args.task.strip():
+        raise Refused("--task must not be empty")
+    if not args.decision or not args.decision.strip():
+        raise Refused("--decision must not be empty")
+    if args.id is not None and not args.id:
+        raise Refused("--id must not be empty")
+    data = {"run": args.run, "task": args.task, "decision": args.decision}
+    if args.note is not None:
+        data["note"] = args.note
+    if args.extra is not None:
+        try:
+            extra = json.loads(args.extra, parse_constant=_reject_constant)
+        except (ValueError, RecursionError) as e:
+            raise Refused(f"--extra is not strict JSON: {e}") from None
+        if not isinstance(extra, dict):
+            raise Refused("--extra must be a JSON object")
+        for reserved in ("run", "task", "decision"):
+            if reserved in extra:
+                raise Refused(f"--extra cannot overwrite reserved key '{reserved}'")
+        data.update(extra)
+
+    target_url = None
+    token = None
+    ssl_ctx = None
+    if args.url:
+        parsed = urllib.parse.urlsplit(args.url)
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise Refused("--url must not contain credentials, query string, or fragment")
+        if parsed.scheme == "https" and parsed.hostname:
+            pass
+        elif parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1"):
+            pass
+        else:
+            raise Refused("--url must be https:// (http:// only for localhost or 127.0.0.1)")
+        token_env = args.token_env or "ORG_INGEST_AUTH_TOKEN"
+        token = (os.environ.get(token_env) or "").strip()
+        if not token:
+            raise Refused(f"environment variable {token_env} must be set when using --url")
+        if args.ca:
+            try:
+                ssl_ctx = ssl.create_default_context(cafile=args.ca)
+            except (OSError, ssl.SSLError) as e:
+                raise Refused(f"--ca: cannot load CA bundle: {e}") from None
+        elif parsed.scheme == "https":
+            ssl_ctx = ssl.create_default_context()
+        path = parsed.path.rstrip("/")
+        if not path.endswith("/v1/decisions"):
+            path = f"{path}/v1/decisions"
+        target_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    elif args.inbox and not os.path.isdir(args.inbox):
+        raise Refused(f"{args.inbox}: the inbox is not a directory")
+
+    stamp, tag = f"{time.time_ns():020d}", secrets.token_hex(4)
+    event = {
+        "id": args.id or f"{stamp}-{tag}",
+        "type": etype,
+        "data": data,
+    }
+    event["signature"] = _sign_event_ssh(ort.event_payload(event), args.key)
+    rendered = json.dumps(event, sort_keys=True, allow_nan=False)
+
+    if target_url:
+        req = urllib.request.Request(
+            target_url,
+            data=rendered.encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ssl_ctx))
+        try:
+            with opener.open(req, timeout=15) as resp:
+                body = resp.read(65536).decode("utf-8", errors="replace").strip()
+                _say(body or json.dumps({"status": "accepted", "id": event["id"]}))
+        except urllib.error.HTTPError as e:
+            detail = e.read(4096).decode("utf-8", errors="replace").strip()
+            raise Refused(f"POST {target_url} failed (HTTP {e.code}): {detail}") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise Refused(f"POST {target_url} failed: {e}") from None
+        return 0
+
+    if args.inbox:
+        name = f"{stamp}-{tag}.json"
+        final = os.path.join(args.inbox, name)
+        tmp = os.path.join(args.inbox, f".{name}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(rendered)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, final)
+        except OSError as e:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise Refused(f"{final}: cannot write the decision: {e.strerror or e}") from None
+        _say(event["id"])
+        return 0
+
+    _say(rendered)
+    return 0
+
+
 # ---------------------------------------------------------------- status
 
 
@@ -830,6 +1041,20 @@ def _parser():
     e.add_argument("--data", help="a JSON object")
     e.add_argument("--id", help="the event id (generated when absent)")
     e.add_argument("--source")
+    d = sub.add_parser("decide", help="sign a decision event with an SSH key and print, enqueue, or POST it")
+    d.add_argument("--run", required=True, help="target run id waiting at the gate")
+    d.add_argument("--task", required=True, help="gate task key")
+    d.add_argument("--decision", required=True, help="decision value (e.g. approve, reject)")
+    d.add_argument("--key", required=True, help="SSH private key or hardware-key handle path for ssh-keygen -Y sign")
+    d.add_argument("--type", default="org.owner-decided", help="reserved decision event type (default: org.owner-decided)")
+    d.add_argument("--id", help="decision event id (generated when absent)")
+    d.add_argument("--note", help="optional human rationale")
+    d.add_argument("--extra", help="optional JSON object of extra data fields")
+    dg = d.add_mutually_exclusive_group()
+    dg.add_argument("--inbox", help="write signed decision atomically into a local inbox directory")
+    dg.add_argument("--url", help="POST signed decision to an ows-engine HTTPS endpoint (/v1/decisions)")
+    d.add_argument("--token-env", default="ORG_INGEST_AUTH_TOKEN", help="env var holding Bearer token for --url")
+    d.add_argument("--ca", help="optional CA bundle path for --url")
     t = sub.add_parser("status", help="print the dispatcher state and the last ledger line of each run")
     t.add_argument("--state", required=True)
     t.add_argument("--json", action="store_true")
@@ -878,6 +1103,8 @@ def main(argv=None, *, host=None, verifier=None, clock=time.monotonic, sleep=tim
             return _serve(args, host, verifier, clock, sleep, engine_dir=engine_dir, stop_event=stop_event)
         if args.cmd == "emit":
             return _emit(args)
+        if args.cmd == "decide":
+            return _decide(args)
         if args.cmd == "assemble":
             packs = _parse_kv_pairs(args.pack, "--pack")
             revs = _parse_kv_pairs(args.rev, "--rev")

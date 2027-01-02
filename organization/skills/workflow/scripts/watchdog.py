@@ -51,7 +51,7 @@ RESPONSE_CAP = 64 * 1024
 CONFIG_CAP = 64 * 1024
 READ_LIMIT = 64 * 1024 * 1024
 BAD_END = ("refused", "error")
-REASONS = ("spec-gap", "ambiguity", "unsolvable", "blocker")
+REASONS = ("spec-gap", "ambiguity", "unsolvable", "blocker", "human-gate")
 VERSION_INCOMPAT_TOKENS = ("version-skew", "core_api", "requires_core", "core version", "version-incompatibility")
 PAGE_CAP = 1500
 
@@ -191,8 +191,23 @@ def _conditions(state, inbox, stale, now, memo):
                     max(age, 0.0),
                     {"reason": "version-incompatibility", "page": why[:PAGE_CAP]},
                 )
-            elif idle > stale:
-                found[(name, "stale-run")] = (f"ledger {name} unchanged at {size} bytes for {idle:.0f} min", idle)
+            else:
+                wdoc = _json(os.path.join(state, "waiting", f"{name}.json"), None)
+                if isinstance(wdoc, dict) and isinstance(wdoc.get("run"), str) and wdoc["run"]:
+                    since = wdoc.get("since")
+                    age = (now - since) / 60 if isinstance(since, (int, float)) and not isinstance(since, bool) else 0.0
+                    rid = wdoc["run"]
+                    page = (
+                        f"Run {rid} is paused at a human gate. "
+                        f"Sign and submit: ows-engine decide --run {rid} --task <task> --decision approve --key <key> --url <url>"
+                    )
+                    found[(name, "human-gate")] = (
+                        f"run {rid} waiting for signed decision",
+                        max(age, 0.0),
+                        {"reason": "human-gate", "page": page[:PAGE_CAP]},
+                    )
+                elif idle > stale:
+                    found[(name, "stale-run")] = (f"ledger {name} unchanged at {size} bytes for {idle:.0f} min", idle)
         elif pstate == "done" and status in BAD_END and isinstance(rec.get("escalation"), dict):
             esc = rec["escalation"]  # B2: the run ended in a typed escalation; send its reason and page
             age = (now - info[1]) / 60 if info else 0.0
